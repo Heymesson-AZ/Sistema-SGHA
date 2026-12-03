@@ -1,4 +1,4 @@
-# 🏢 SG3S — Sistema de Gerenciamento
+# 🏢 SGHA — Sistema de Gerenciamento
 
 Sistema web de gerenciamento comercial desenvolvido individualmente, do zero, como **Projeto Integrador (PI)** do curso técnico em **Análise e Desenvolvimento de Sistemas (ADS)**.
 
