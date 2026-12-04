@@ -1,9 +1,28 @@
+// ============================================================================
+// SCRIPT DE ALTERAÇÃO DE PEDIDOS
+// Utiliza mostrarAlerta(), formatarMoeda(), debounce(), ativarSpinner(),
+// desativarSpinner() e createHiddenInput() centralizados em assets/js/utils.js.
+// ============================================================================
+
 document.addEventListener("DOMContentLoaded", function () {
   // Inicializa a lógica para cada modal que tiver a classe 'modal-alterar-pedido'.
-  document.querySelectorAll(".modal-alterar-pedido").forEach(function (modal) {
-    const parts = modal.id.split("_");
-    const numeroPedido = parts[parts.length - 1];
-    inicializarAlterarPedido(numeroPedido);
+  function vincularModaisAlterarPedido(escopo) {
+    (escopo || document).querySelectorAll(".modal-alterar-pedido").forEach(function (modal) {
+      if (modal.dataset.sghaPedidoBound === "1") return;
+      modal.dataset.sghaPedidoBound = "1";
+      const parts = modal.id.split("_");
+      const numeroPedido = parts[parts.length - 1];
+      inicializarAlterarPedido(numeroPedido);
+    });
+  }
+
+  vincularModaisAlterarPedido(document);
+
+  // Vincula automaticamente novas modais de pedido carregadas pelo botão "Carregar mais"
+  window.addEventListener("sgha:novosRegistrosCarregados", function (event) {
+    if (event.detail && event.detail.tipo === "pedido") {
+      vincularModaisAlterarPedido(event.detail.container || document);
+    }
   });
 
   /**
@@ -17,6 +36,7 @@ document.addEventListener("DOMContentLoaded", function () {
     let valorTotal = 0;
     let valorFrete = 0;
     let produtoSelecionado = null;
+    const DEBOUNCE_DELAY = 250;
 
     // ===========================
     // SELETORES DO DOM
@@ -31,45 +51,8 @@ document.addEventListener("DOMContentLoaded", function () {
     const freteEl = document.getElementById(`frete_${numeroPedido}`);
     const selectPagamento = formEl?.querySelector(`select[name='id_forma_pagamento']`);
 
-    // Funções de Alerta, Formatação de Moeda e Spinner
-    function mostrarAlerta(mensagem, tipo = "danger", duracao = 3000) {
-      const alerta = document.createElement("div");
-      alerta.className = `alert alert-${tipo} alert-dismissible fade show shadow`;
-      alerta.innerHTML = `${mensagem} <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Fechar"></button>`;
-      Object.assign(alerta.style, { position: "fixed", top: "20px", right: "20px", zIndex: 1055, });
-      document.body.appendChild(alerta);
-      setTimeout(() => alerta.remove(), duracao);
-    }
-
-    function formatarMoeda(valor) {
-      return "R$ " + Number(valor).toFixed(2).replace(".", ",");
-    }
-
-    function ativarSpinner(botaoOuInput) {
-      try {
-        botaoOuInput.disabled = true;
-        botaoOuInput.dataset.originalText = botaoOuInput.innerHTML ?? botaoOuInput.value ?? "";
-        if (botaoOuInput.tagName === "BUTTON") {
-          botaoOuInput.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span> Buscando...`;
-        } else {
-          botaoOuInput.value = "";
-        }
-      } catch (e) { /* silent */ }
-    }
-
-    function desativarSpinner(botaoOuInput) {
-      try {
-        botaoOuInput.disabled = false;
-        if (botaoOuInput.tagName === "BUTTON") {
-          botaoOuInput.innerHTML = botaoOuInput.dataset.originalText || botaoOuInput.innerHTML;
-        } else {
-          botaoOuInput.value = botaoOuInput.dataset.originalText || botaoOuInput.value;
-        }
-      } catch (e) { /* silent */ }
-    }
-
     // ===========================
-    // ATUALIZAÇÔES DE TOTAIS E BOTÕES
+    // ATUALIZAÇÕES DE TOTAIS E BOTÕES
     // ===========================
     function getIdCliente() {
       return formEl?.querySelector('input[name="id_cliente"]')?.value;
@@ -90,7 +73,7 @@ document.addEventListener("DOMContentLoaded", function () {
     function recalcularTotaisAPartirDaTabela() {
       valorTotal = 0;
       if (!tbody) return;
-      tbody.querySelectorAll("tr").forEach(tr => {
+      tbody.querySelectorAll("tr").forEach((tr) => {
         const hiddenTotal = tr.querySelector("input[name$='[valor_total]']");
         if (hiddenTotal) {
           valorTotal += parseFloat(hiddenTotal.value) || 0;
@@ -111,7 +94,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!tbody) return;
       const linhas = tbody.querySelectorAll("tr");
       const botoes = tbody.querySelectorAll(".btn-remover-item");
-      botoes.forEach(btn => btn.disabled = (linhas.length <= 1));
+      botoes.forEach((btn) => (btn.disabled = linhas.length <= 1));
     }
 
     function verificarLimiteCredito() {
@@ -126,8 +109,8 @@ document.addEventListener("DOMContentLoaded", function () {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: `verificar_limite=1&id_cliente=${idCliente}&valor_total=${total}`,
       })
-        .then(res => res.text())
-        .then(resdata => {
+        .then((res) => res.text())
+        .then((resdata) => {
           if (!resdata.trim()) {
             verificarBotaoSalvar();
             return;
@@ -136,23 +119,27 @@ document.addEventListener("DOMContentLoaded", function () {
             const json = JSON.parse(resdata);
             if (json.status === false) {
               btnSalvar.disabled = true;
-              mostrarAlerta(`⚠️ Limite de crédito excedido!<br><strong>Limite:</strong> R$ ${parseFloat(json.limite_credito).toFixed(2).replace(".", ",")}<br><strong>Pedido:</strong> R$ ${total.toFixed(2).replace(".", ",")}`, "danger", 6000);
+              mostrarAlerta(
+                `⚠️ Limite de crédito excedido!<br><strong>Limite:</strong> R$ ${parseFloat(json.limite_credito).toFixed(2).replace(".", ",")}<br><strong>Pedido:</strong> R$ ${total.toFixed(2).replace(".", ",")}`,
+                "danger",
+                6000
+              );
             } else {
               verificarBotaoSalvar();
             }
           } catch (e) {
             verificarBotaoSalvar();
           }
-        }).catch(() => {
+        })
+        .catch(() => {
           btnSalvar.disabled = true;
           mostrarAlerta("Erro ao verificar limite de crédito!", "danger");
         });
     }
 
     // ===========================
-    // BUSCAS (cliente/produto) e DEBOUNCE
+    // BUSCAS (cliente/produto) COM CACHE E ABORTCONTROLLER
     // ===========================
-    // (As funções de busca e debounce permanecem inalteradas)
     function buscarCliente(termo) {
       const resultado = document.getElementById(`resultado_busca_cliente_${numeroPedido}`);
       if (!resultado) return;
@@ -161,21 +148,19 @@ document.addEventListener("DOMContentLoaded", function () {
         verificarBotaoSalvar();
         return;
       }
-      try { ativarSpinner(clienteInput); } catch (e) { }
-      fetch("index.php", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      ativarSpinner(clienteInput);
+      window.SGHA.fetchComCacheEAbort(`alterar_cliente_${numeroPedido}`, "index.php", {
         body: `cliente_pedido=${encodeURIComponent(termo)}`,
+        ttlMs: 25000,
       })
-        .then(res => res.text())
-        .then(data => {
+        .then((data) => {
           resultado.innerHTML = data;
-          try { desativarSpinner(clienteInput); } catch (e) { }
         })
-        .catch(() => {
+        .catch((err) => {
+          if (err && err.name === "AbortError") return;
           mostrarAlerta("Erro ao buscar cliente.");
-          try { desativarSpinner(clienteInput); } catch (e) { }
-        });
+        })
+        .finally(() => desativarSpinner(clienteInput));
     }
 
     function buscarProduto(termo) {
@@ -187,43 +172,35 @@ document.addEventListener("DOMContentLoaded", function () {
         produtoSelecionado = null;
         return;
       }
-      try { ativarSpinner(produtoInput); } catch (e) { }
-      fetch("index.php", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      ativarSpinner(produtoInput);
+      window.SGHA.fetchComCacheEAbort(`alterar_produto_${numeroPedido}`, "index.php", {
         body: `produto_pedido=${encodeURIComponent(termo)}`,
+        ttlMs: 20000,
       })
-        .then(res => res.text())
-        .then(data => {
+        .then((data) => {
           resultado.innerHTML = data;
-          try { desativarSpinner(produtoInput); } catch (e) { }
         })
-        .catch(() => {
+        .catch((err) => {
+          if (err && err.name === "AbortError") return;
           mostrarAlerta("Erro ao buscar produto.");
-          try { desativarSpinner(produtoInput); } catch (e) { }
-        });
+        })
+        .finally(() => desativarSpinner(produtoInput));
     }
 
-    let timeoutCliente = null;
-    let timeoutProduto = null;
-    const DEBOUNCE_DELAY = 800;
+    const buscarClienteDebounced = debounce(buscarCliente, DEBOUNCE_DELAY);
+    const buscarProdutoDebounced = debounce(buscarProduto, DEBOUNCE_DELAY);
 
     if (clienteInput) {
       clienteInput.addEventListener("input", (e) => {
-        clearTimeout(timeoutCliente);
-        const termo = e.target.value.trim();
-        timeoutCliente = setTimeout(() => buscarCliente(termo), DEBOUNCE_DELAY);
+        buscarClienteDebounced(e.target.value.trim());
       });
     }
 
     if (produtoInput) {
       produtoInput.addEventListener("input", (e) => {
-        clearTimeout(timeoutProduto);
-        const termo = e.target.value.trim();
-        timeoutProduto = setTimeout(() => buscarProduto(termo), DEBOUNCE_DELAY);
+        buscarProdutoDebounced(e.target.value.trim());
       });
     }
-
 
     // ===========================
     // DELEGAÇÃO: seleção de cliente/produto
@@ -233,10 +210,10 @@ document.addEventListener("DOMContentLoaded", function () {
       resultadoClienteContainer.addEventListener("click", function (e) {
         const clienteItem = e.target.closest(".cliente-item");
         if (!clienteItem) return;
-        const nome = clienteItem.textContent.trim();
+        const nome = (clienteItem.dataset.nome || clienteItem.textContent).trim();
         const id = clienteItem.dataset.id;
         if (clienteInput) clienteInput.value = nome;
-        const hidden = formEl.querySelector('input[name="id_cliente"]');
+        const hidden = formEl?.querySelector('input[name="id_cliente"]');
         if (hidden) hidden.value = id;
         this.innerHTML = "";
         verificarLimiteCredito();
@@ -261,14 +238,20 @@ document.addEventListener("DOMContentLoaded", function () {
 
         let hidden = document.getElementById(`id_produto_hidden_${numeroPedido}`);
         if (!hidden) {
-          hidden = document.createElement("input");
-          hidden.type = "hidden";
+          hidden = createHiddenInput("", id, produtoInput?.parentElement);
           hidden.id = `id_produto_hidden_${numeroPedido}`;
-          produtoInput?.parentElement.appendChild(hidden);
+        } else {
+          hidden.value = id;
         }
-        hidden.value = id;
 
-        produtoSelecionado = { id, nome, cor: cor || '', largura: largura || '', valorVenda: parseFloat(valorvenda) || 0, quantidade: parseFloat(quantidade) || 0 };
+        produtoSelecionado = {
+          id,
+          nome,
+          cor: cor || "",
+          largura: largura || "",
+          valorVenda: parseFloat(valorvenda) || 0,
+          quantidade: parseFloat(quantidade) || 0,
+        };
         this.innerHTML = "";
       });
     }
@@ -277,11 +260,9 @@ document.addEventListener("DOMContentLoaded", function () {
       selectPagamento.addEventListener("change", verificarBotaoSalvar);
     }
 
-
     // ===========================
     // FRETE
     // ===========================
-    // (A função de frete permanece inalterada)
     if (freteEl) {
       const raw = freteEl.value || "";
       if (raw.trim()) {
@@ -305,7 +286,7 @@ document.addEventListener("DOMContentLoaded", function () {
       btnAdicionar.addEventListener("click", function () {
         const idProduto = document.getElementById(`id_produto_hidden_${numeroPedido}`)?.value;
         // <-- AJUSTADO: Substitui a vírgula por ponto antes de converter para número
-        const qtd = parseFloat(qtdInput?.value.replace(',', '.'));
+        const qtd = parseFloat(qtdInput?.value.replace(",", "."));
 
         if (!produtoSelecionado || !idProduto || !qtd || qtd <= 0) {
           return mostrarAlerta("Selecione um produto e uma quantidade válida!", "warning");
@@ -335,39 +316,33 @@ document.addEventListener("DOMContentLoaded", function () {
 
             // Criação das células da tabela (estrutura correta)
             const cellNome = tr.insertCell(0);
-            cellNome.className = 'text-start';
+            cellNome.className = "text-start";
             cellNome.textContent = produtoSelecionado.nome;
-            tr.insertCell(1).textContent = produtoSelecionado.cor || '-';
-            tr.insertCell(2).textContent = produtoSelecionado.largura || '-';
+            tr.insertCell(1).textContent = produtoSelecionado.cor || "-";
+            tr.insertCell(2).textContent = produtoSelecionado.largura || "-";
             const cellQtd = tr.insertCell(3);
             const inputQtdNaTabela = document.createElement("input");
             inputQtdNaTabela.type = "text";
             inputQtdNaTabela.className = "form-control form-control-sm text-center quantidade-item";
             inputQtdNaTabela.name = `itens[${idProduto}][quantidade]`;
-            inputQtdNaTabela.value = String(qtd).replace('.', ','); // Exibe com vírgula na tabela
+            inputQtdNaTabela.value = String(qtd).replace(".", ","); // Exibe com vírgula na tabela
             inputQtdNaTabela.min = 1;
-            inputQtdNaTabela.dataset.valorAnterior = String(qtd).replace('.', ',');
+            inputQtdNaTabela.dataset.valorAnterior = String(qtd).replace(".", ",");
             cellQtd.appendChild(inputQtdNaTabela);
             tr.insertCell(4).textContent = formatarMoeda(valorUnitario);
             tr.insertCell(5).textContent = formatarMoeda(valorLinha);
             const cellBtn = tr.insertCell(6);
-            cellBtn.className = 'acao-item';
+            cellBtn.className = "acao-item";
             const btnRemover = document.createElement("button");
             btnRemover.type = "button";
             btnRemover.className = "btn btn-outline-danger btn-sm btn-remover-item";
+            btnRemover.title = "Remover produto";
             btnRemover.innerHTML = '<i class="bi bi-trash"></i>';
             cellBtn.appendChild(btnRemover);
 
-            const createHiddenInput = (name, value) => {
-              const input = document.createElement("input");
-              input.type = "hidden";
-              input.name = name;
-              input.value = value;
-              return input;
-            };
-            tr.appendChild(createHiddenInput(`itens[${idProduto}][id_produto]`, idProduto));
-            tr.appendChild(createHiddenInput(`itens[${idProduto}][valor_unitario]`, valorUnitario.toFixed(2)));
-            tr.appendChild(createHiddenInput(`itens[${idProduto}][valor_total]`, valorLinha.toFixed(2)));
+            createHiddenInput(`itens[${idProduto}][id_produto]`, idProduto, tr);
+            createHiddenInput(`itens[${idProduto}][valor_unitario]`, valorUnitario.toFixed(2), tr);
+            createHiddenInput(`itens[${idProduto}][valor_total]`, valorLinha.toFixed(2), tr);
 
             recalcularTotaisAPartirDaTabela();
             configurarBotoesRemover();
@@ -375,7 +350,8 @@ document.addEventListener("DOMContentLoaded", function () {
             if (produtoInput) produtoInput.value = "";
             if (qtdInput) qtdInput.value = "";
             document.getElementById(`id_produto_hidden_${numeroPedido}`)?.remove();
-            document.getElementById(`resultado_busca_produto_${numeroPedido}`).innerHTML = "";
+            const resProd = document.getElementById(`resultado_busca_produto_${numeroPedido}`);
+            if (resProd) resProd.innerHTML = "";
             produtoSelecionado = null;
           })
           .catch(() => mostrarAlerta("Erro ao verificar estoque!", "danger"));
@@ -393,16 +369,19 @@ document.addEventListener("DOMContentLoaded", function () {
         }
       });
 
-      tbody.addEventListener("input", function (e) {
-        const input = e.target.closest(".quantidade-item");
-        if (!input) return;
-
+      // Debounce evita alertas falsos enquanto o usuário apaga ou digita valores decimais (ex.: "2,5")
+      const validarQuantidadeEditada = debounce((input) => {
         const tr = input.closest("tr");
         if (!tr) return;
 
         const idProduto = tr.dataset.idProduto;
         // <-- AJUSTADO: Substitui a vírgula por ponto ao editar na tabela
-        const novaQtd = parseFloat(input.value.replace(',', '.'));
+        const textoLimpo = input.value.trim();
+        if (textoLimpo === "" || textoLimpo.endsWith(",") || textoLimpo.endsWith(".")) {
+          return;
+        }
+
+        const novaQtd = parseFloat(textoLimpo.replace(",", "."));
         const valorUnitario = parseFloat(tr.querySelector("input[name$='[valor_unitario]']")?.value) || 0;
         const hiddenTotal = tr.querySelector("input[name$='[valor_total]']");
         const cellTotal = tr.querySelector("td:nth-child(6)");
@@ -419,8 +398,8 @@ document.addEventListener("DOMContentLoaded", function () {
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: `verificar_quantidade=1&id_produto=${idProduto}&quantidade=${novaQtd}`,
         })
-          .then(res => res.text())
-          .then(data => {
+          .then((res) => res.text())
+          .then((data) => {
             if (data.includes("erro_quantidade")) {
               mostrarAlerta("Estoque insuficiente!", "warning");
               input.value = valorAnterior;
@@ -436,6 +415,12 @@ document.addEventListener("DOMContentLoaded", function () {
             mostrarAlerta("Erro ao verificar estoque!", "danger");
             input.value = valorAnterior;
           });
+      }, 400);
+
+      tbody.addEventListener("input", function (e) {
+        const input = e.target.closest(".quantidade-item");
+        if (!input) return;
+        validarQuantidadeEditada(input);
       });
 
       tbody.addEventListener("click", function (e) {
@@ -450,7 +435,6 @@ document.addEventListener("DOMContentLoaded", function () {
     // ===========================
     // SALVAR ALTERAÇÃO
     // ===========================
-    // (A função de salvar permanece inalterada)
     if (btnSalvar) {
       btnSalvar.addEventListener("click", function (e) {
         e.preventDefault();
@@ -462,6 +446,7 @@ document.addEventListener("DOMContentLoaded", function () {
           return mostrarAlerta("Preencha todos os campos obrigatórios e verifique os produtos e o limite de crédito!", "warning", 4000);
         }
 
+        const idPedido = formEl?.querySelector('input[name="id_pedido"]')?.value || numeroPedido;
         const origem = formEl?.querySelector('input[name="origem"]')?.value || "";
         const frete = Number(valorFrete).toFixed(2);
         const total = Number((valorTotal + valorFrete).toFixed(2));
@@ -471,7 +456,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
         form.innerHTML = `
           <input type="hidden" name="alterar_pedido" value="1">
-          <input type="hidden" name="id_pedido" value="${numeroPedido}">
+          <input type="hidden" name="id_pedido" value="${idPedido}">
           <input type="hidden" name="id_cliente" value="${idCliente}">
           <input type="hidden" name="status_pedido" value="${status}">
           <input type="hidden" name="valor_total" value="${total}">
@@ -482,7 +467,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
         tbody.querySelectorAll("tr").forEach((tr, i) => {
           const idProduto = tr.dataset.idProduto;
-          const quantidade = tr.querySelector("input.quantidade-item")?.value.replace(',', '.') || 0; // Envia com ponto
+          const quantidade = tr.querySelector("input.quantidade-item")?.value.replace(",", ".") || 0; // Envia com ponto
           const valorUnitario = tr.querySelector("input[name$='[valor_unitario]']")?.value || 0;
           const totalValorProduto = tr.querySelector("input[name$='[valor_total]']")?.value || 0;
 
@@ -500,18 +485,18 @@ document.addEventListener("DOMContentLoaded", function () {
       });
     }
 
-
     // ===========================
     // CONFIGURAÇÃO INICIAL
     // ===========================
     function configurarLinhasPreExistentes() {
       if (!tbody) return;
-      tbody.querySelectorAll("tr").forEach(tr => {
+      tbody.querySelectorAll("tr").forEach((tr) => {
         let cellBtn = tr.querySelector(".acao-item") || tr.cells[6];
         if (cellBtn && !cellBtn.querySelector(".btn-remover-item")) {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn btn-outline-danger btn-sm btn-remover-item";
+          btn.title = "Remover produto";
           btn.innerHTML = '<i class="bi bi-trash"></i>';
           cellBtn.appendChild(btn);
         }

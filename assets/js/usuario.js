@@ -1,25 +1,8 @@
-
-function toggleSenha(id_usuario, isConfirm) {
-  const inputId = isConfirm ? "confSenha" + id_usuario : "senha" + id_usuario;
-  const iconId  = isConfirm ? "toggleConfSenhaIcon" + id_usuario : "toggleSenhaIcon" + id_usuario;
-
-  const input = document.getElementById(inputId);
-  const icon  = document.getElementById(iconId);
-  if (!input || !icon) return;
-
-  if (input.type === "password") {
-    input.type = "text";
-    icon.classList.remove("fa-eye");
-    icon.classList.add("fa-eye-slash");
-  } else {
-    input.type = "password";
-    icon.classList.remove("fa-eye-slash");
-    icon.classList.add("fa-eye");
-  }
-}
-
-// 🔐 expõe para o onclick do HTML
-window.toggleSenha = toggleSenha;
+// ============================================================================
+// SCRIPT DA PÁGINA DE USUÁRIOS
+// Aplica máscaras de CPF e telefone nos formulários e modais de usuário.
+// A função toggleSenha(id_usuario, isConfirm) está centralizada em assets/js/utils.js.
+// ============================================================================
 
 // (opcional) seu ready pode ficar só com as máscaras
 $(document).ready(function () {
