@@ -1,6 +1,7 @@
 <?php
-session_start(); // Garante que a sessão está ativa
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
 $objController = new Controller();
 $objController->logout();
- // Chama o método que faz o logout
 ?>
