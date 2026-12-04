@@ -210,8 +210,51 @@ class Produto extends Conexao
             return false;
         }
     }
-    // Consultar Produtos
-    public function consultarProduto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor)
+    // Conta o total de produtos para paginação "Carregar mais"
+    public function contarProdutos($nome_produto = null, $id_tipo_produto = null, $id_cor = null, $id_fornecedor = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM produto AS p";
+        $condicoes = [];
+        if (!empty($nome_produto)) {
+            $condicoes[] = "p.nome_produto LIKE :nome_produto";
+        }
+        if (!empty($id_tipo_produto)) {
+            $condicoes[] = "p.id_tipo_produto = :id_tipo_produto";
+        }
+        if (!empty($id_cor)) {
+            $condicoes[] = "p.id_cor = :id_cor";
+        }
+        if (!empty($id_fornecedor)) {
+            $condicoes[] = "p.id_fornecedor = :id_fornecedor";
+        }
+        if (count($condicoes) > 0) {
+            $sql .= " WHERE " . implode(" AND ", $condicoes);
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if (!empty($nome_produto)) {
+                $query->bindValue(':nome_produto', "%" . $nome_produto . "%", PDO::PARAM_STR);
+            }
+            if (!empty($id_tipo_produto)) {
+                $query->bindValue(':id_tipo_produto', $id_tipo_produto, PDO::PARAM_INT);
+            }
+            if (!empty($id_cor)) {
+                $query->bindValue(':id_cor', $id_cor, PDO::PARAM_INT);
+            }
+            if (!empty($id_fornecedor)) {
+                $query->bindValue(':id_fornecedor', $id_fornecedor, PDO::PARAM_INT);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar produtos: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // Consultar Produtos (com suporte opcional a LIMIT/OFFSET para carregamento progressivo)
+    public function consultarProduto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor, $limite = null, $offset = 0)
     {
         // Setando os atributos
         $this->setNomeProduto($nome_produto);
@@ -268,6 +311,10 @@ class Produto extends Conexao
         // Ordenação
         $sql .= " ORDER BY p.nome_produto ASC";
 
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -284,6 +331,10 @@ class Produto extends Conexao
             }
             if (!empty($this->getIdFornecedor())) {
                 $query->bindValue(':id_fornecedor', $this->getIdFornecedor(), PDO::PARAM_INT);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(':limite', (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(':offset', max(0, (int)$offset), PDO::PARAM_INT);
             }
 
             $query->execute();
@@ -461,7 +512,7 @@ class Produto extends Conexao
             return false;
         }
     }
-    // consultarProdutoPedido
+    // consultarProdutoPedido (LIMIT 25 otimiza autocomplete e tráfego HTTP)
     public function consultarProdutoDinamico($produto)
     {
         $sql = "SELECT id_produto, nome_produto, c.nome_cor AS cor , largura, valor_venda, quantidade
@@ -470,7 +521,9 @@ class Produto extends Conexao
             INNER JOIN cor c ON p.id_cor = c.id_cor
             WHERE nome_produto LIKE :produto
             OR tp.nome_tipo LIKE :produto
-            OR c.nome_cor LIKE :produto";
+            OR c.nome_cor LIKE :produto
+            ORDER BY nome_produto ASC
+            LIMIT 25";
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -482,6 +535,49 @@ class Produto extends Conexao
             return false;
         }
     }
+    /**
+     * Verifica se já existe produto com a mesma combinação identificadora
+     * (nome, cor, largura, fornecedor e tipo), podendo ignorar o próprio ID durante alteração.
+     */
+    public function existeProdutoDuplicado(
+        $nome_produto,
+        $id_cor,
+        $largura,
+        $id_fornecedor,
+        $id_tipo_produto,
+        $ignorar_id_produto = null
+    ): bool {
+        $sql = "SELECT id_produto
+                FROM produto
+                WHERE LOWER(TRIM(nome_produto)) = LOWER(TRIM(:nome_produto))
+                  AND id_cor = :id_cor
+                  AND ROUND(largura, 2) = ROUND(:largura, 2)
+                  AND id_fornecedor = :id_fornecedor
+                  AND id_tipo_produto = :id_tipo_produto";
+        if ($ignorar_id_produto !== null && (int)$ignorar_id_produto > 0) {
+            $sql .= " AND id_produto <> :ignorar_id";
+        }
+        $sql .= " LIMIT 1";
+
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            $query->bindValue(':nome_produto', trim((string)$nome_produto), PDO::PARAM_STR);
+            $query->bindValue(':id_cor', (int)$id_cor, PDO::PARAM_INT);
+            $query->bindValue(':largura', (float)$largura, PDO::PARAM_STR);
+            $query->bindValue(':id_fornecedor', (int)$id_fornecedor, PDO::PARAM_INT);
+            $query->bindValue(':id_tipo_produto', (int)$id_tipo_produto, PDO::PARAM_INT);
+            if ($ignorar_id_produto !== null && (int)$ignorar_id_produto > 0) {
+                $query->bindValue(':ignorar_id', (int)$ignorar_id_produto, PDO::PARAM_INT);
+            }
+            $query->execute();
+            return (bool)$query->fetch(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            error_log("Erro ao verificar duplicidade de produto: " . $e->getMessage());
+            return false;
+        }
+    }
+
     public function verificarProduto($nome_produto, $id_cor, $largura, $id_fornecedor, $id_tipo_produto)
     {
         $this->setNomeProduto($nome_produto);
@@ -490,32 +586,14 @@ class Produto extends Conexao
         $this->setIdFornecedor($id_fornecedor);
         $this->setIdTipoProduto($id_tipo_produto);
 
-        $sqlProduto = "SELECT id_produto
-                        FROM produto
-                        WHERE nome_produto = :nome_produto
-                        AND id_cor = :id_cor
-                        AND largura = :largura
-                        AND id_fornecedor = :id_fornecedor
-                        AND id_tipo_produto = :id_tipo_produto
-                        LIMIT 1";
         $sqlFornecedor = "SELECT razao_social FROM fornecedor WHERE id_fornecedor = :id_fornecedor LIMIT 1";
         $sqlCor        = "SELECT nome_cor FROM cor WHERE id_cor = :id_cor LIMIT 1";
-        $sqlTipo  = "SELECT nome_tipo FROM tipo_produto WHERE id_tipo_produto = :id_tipo_produto LIMIT 1";
+        $sqlTipo       = "SELECT nome_tipo FROM tipo_produto WHERE id_tipo_produto = :id_tipo_produto LIMIT 1";
         try {
             $bd = $this->conectarBanco();
 
-            // 1) Verificar se o produto existe
-            $query = $bd->prepare($sqlProduto);
-            $query->bindValue(':nome_produto', $this->getNomeProduto(), PDO::PARAM_STR);
-            $query->bindValue(':id_cor', $this->getIdCor(), PDO::PARAM_INT);
-            $query->bindValue(':largura', $this->getLargura(), PDO::PARAM_STR);
-            $query->bindValue(':id_fornecedor', $this->getIdFornecedor(), PDO::PARAM_INT);
-            $query->bindValue(':id_tipo_produto', $this->getIdTipoProduto(), PDO::PARAM_INT);
-            $query->execute();
-
-            $produto = $query->fetch(PDO::FETCH_ASSOC);
-
-            if ($produto) {
+            // 1) Verificar se o produto já existe (ignorando caixa e espaços extras no nome)
+            if ($this->existeProdutoDuplicado($nome_produto, $id_cor, $largura, $id_fornecedor, $id_tipo_produto)) {
                 return ['existe' => true];
             }
 
@@ -591,7 +669,8 @@ class Produto extends Conexao
 
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
         } catch (PDOException $e) {
-            die("Erro ao buscar produtos abaixo do mínimo: " . $e->getMessage());
+            error_log("Erro ao buscar produtos abaixo do mínimo: " . $e->getMessage());
+            return [];
         }
     }
 
@@ -601,32 +680,35 @@ class Produto extends Conexao
     public function produtosComBaixoEstoque($limite = null)
     {
         try {
-            // Base da query
-            $sql = "SELECT
-                    p.nome_produto,
-                    p.quantidade,
-                    p.quantidade_minima,
-                    (p.quantidade_minima - p.quantidade) AS falta
-                    FROM produto p
-                    WHERE p.quantidade < p.quantidade_minima";
+            $usarLimite = ($limite !== null && $limite !== '' && is_numeric($limite) && (float)$limite > 0);
 
-            // Array de condições extras
-            $condicoes = [];
-
-            // Se limite foi informado, adiciona condição
-            if (!empty($limite)) {
-                $condicoes[] = "p.quantidade_minima <= :limite";
+            if ($usarLimite) {
+                $sql = "SELECT
+                        p.nome_produto,
+                        p.quantidade,
+                        p.quantidade_minima,
+                        (:limite_falta - p.quantidade) AS falta
+                        FROM produto p
+                        WHERE p.quantidade < :limite
+                        ORDER BY falta DESC";
+            } else {
+                $sql = "SELECT
+                        p.nome_produto,
+                        p.quantidade,
+                        p.quantidade_minima,
+                        (p.quantidade_minima - p.quantidade) AS falta
+                        FROM produto p
+                        WHERE p.quantidade < p.quantidade_minima
+                        ORDER BY falta DESC";
             }
-
-            // Ordenação
-            $sql .= " ORDER BY falta DESC";
 
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
 
-            // Bind opcional do limite
-            if (!empty($limite)) {
-                $query->bindValue(':limite', $limite, PDO::PARAM_INT);
+            if ($usarLimite) {
+                $valorLimite = (float)$limite;
+                $query->bindValue(':limite_falta', $valorLimite, PDO::PARAM_STR);
+                $query->bindValue(':limite', $valorLimite, PDO::PARAM_STR);
             }
 
             $query->execute();

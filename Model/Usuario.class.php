@@ -148,8 +148,35 @@ class Usuario extends Conexao
             return false;
         }
     }
-    // metodo para consultar usuario
-    public function ConsultarUsuario($nome_usuario, $id_perfil)
+    // Conta o total de usuários para paginação "Carregar mais"
+    public function contarUsuarios($nome_usuario = null, $id_perfil = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM usuario AS u LEFT JOIN perfil_usuario AS p ON u.id_perfil = p.id_perfil WHERE TRUE";
+        if (!empty($nome_usuario)) {
+            $sql .= " AND u.nome_usuario LIKE :nome_usuario";
+        }
+        if (!empty($id_perfil)) {
+            $sql .= " AND p.id_perfil = :id_perfil";
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if (!empty($nome_usuario)) {
+                $query->bindValue(':nome_usuario', "%" . $nome_usuario . "%", PDO::PARAM_STR);
+            }
+            if (!empty($id_perfil)) {
+                $query->bindValue(':id_perfil', $id_perfil, PDO::PARAM_INT);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar usuários: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // metodo para consultar usuario (com suporte opcional a LIMIT/OFFSET)
+    public function ConsultarUsuario($nome_usuario, $id_perfil, $limite = null, $offset = 0)
     {
         // Settar atributos
         $this->setNomeUsuario($nome_usuario);
@@ -167,7 +194,11 @@ class Usuario extends Conexao
             $sql .= " AND p.id_perfil = :id_perfil ";
         }
 
-        $sql .= " ORDER BY p.id_perfil";
+        $sql .= " ORDER BY p.id_perfil, u.nome_usuario ASC";
+
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
 
         // Executa a query
         try {
@@ -181,6 +212,10 @@ class Usuario extends Conexao
             }
             if (!empty($this->getIdPerfil())) {
                 $query->bindValue(':id_perfil', $this->getIdPerfil(), PDO::PARAM_INT);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(':limite', (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(':offset', max(0, (int)$offset), PDO::PARAM_INT);
             }
             // Executar a query
             $query->execute();
@@ -481,23 +516,83 @@ class Usuario extends Conexao
             return "Erro: Não é possível excluir este usuário, pois ele possui registros associados no sistema (como auditorias, pedidos, etc.).";
         }
     }
-    // metodo para altera a senha do usuario
-    public function alterarSenha($id_usuario, $senha)
+    // metodo para altera a senha do usuario (exige confirmação com a senha atual do usuário logado)
+    public function alterarSenha($id_usuario, $senha, $senhaAtual = null)
     {
         $this->setIdUsuario($id_usuario);
         $this->setSenha($senha);
         try {
             // Conectar com o banco
             $bd = $this->conectarBanco();
+
+            $id_usuario_logado = $_SESSION['id_usuario'] ?? null;
+            $id_usuario_alvo = (int)$this->getIdUsuario();
+
+            if (!$id_usuario_logado) {
+                return "Erro: Usuário não autenticado.";
+            }
+
+            // Exige a senha atual do usuário logado para autorizar a alteração (própria ou de terceiros)
+            if (!is_string($senhaAtual) || $senhaAtual === '') {
+                return "Erro: Informe sua senha atual para confirmar a alteração de senha.";
+            }
+
+            $sqlSenhaLogado = "SELECT senha FROM usuario WHERE id_usuario = :id_usuario_logado LIMIT 1";
+            $qSenhaLogado = $bd->prepare($sqlSenhaLogado);
+            $qSenhaLogado->bindValue(':id_usuario_logado', $id_usuario_logado, PDO::PARAM_INT);
+            $qSenhaLogado->execute();
+            $hashLogado = $qSenhaLogado->fetchColumn();
+
+            if (!$hashLogado || !password_verify($senhaAtual, $hashLogado)) {
+                return "Erro: Sua senha atual está incorreta. A alteração de senha não foi autorizada.";
+            }
+
+            if ($id_usuario_logado != $id_usuario_alvo) {
+                $sqlPerfis = "SELECT u.id_usuario, p.perfil_usuario
+                              FROM usuario u
+                              JOIN perfil_usuario p ON u.id_perfil = p.id_perfil
+                              WHERE u.id_usuario = :id_usuario_logado OR u.id_usuario = :id_usuario_alvo";
+                $qPerfis = $bd->prepare($sqlPerfis);
+                $qPerfis->bindValue(':id_usuario_logado', $id_usuario_logado, PDO::PARAM_INT);
+                $qPerfis->bindValue(':id_usuario_alvo', $id_usuario_alvo, PDO::PARAM_INT);
+                $qPerfis->execute();
+                $perfisEncontrados = $qPerfis->fetchAll(PDO::FETCH_ASSOC);
+
+                $perfil_logado = null;
+                $perfil_alvo = null;
+                foreach ($perfisEncontrados as $p) {
+                    if ($p['id_usuario'] == $id_usuario_logado) $perfil_logado = $p['perfil_usuario'];
+                    if ($p['id_usuario'] == $id_usuario_alvo) $perfil_alvo = $p['perfil_usuario'];
+                }
+
+                if (!$perfil_logado || !$perfil_alvo) {
+                    return "Erro: Usuário não encontrado.";
+                }
+
+                if ($perfil_logado === 'Administrador Master') {
+                    // Permitido
+                } elseif ($perfil_logado === 'Administrador') {
+                    if ($perfil_alvo === 'Administrador Master') {
+                        return "Erro: Um Administrador não pode alterar a senha de um Administrador Master.";
+                    }
+                } else {
+                    return "Erro: Você não tem permissão para alterar a senha de outros usuários.";
+                }
+            }
+
             $sql = "UPDATE usuario SET senha = :senha WHERE id_usuario = :id_usuario";
             $query = $bd->prepare($sql);
-            $query->bindValue(':id_usuario', $this->getIdUsuario(), PDO::PARAM_INT);
+            $query->bindValue(':id_usuario', $id_usuario_alvo, PDO::PARAM_INT);
             $query->bindValue(':senha', $senha, PDO::PARAM_STR);
             $query->execute();
+
+            // Revoga tokens de "Manter logado" do usuário cuja senha foi alterada
+            $this->revogarTodosTokensUsuario($id_usuario_alvo);
+
             return true;
         } catch (PDOException $e) {
-            print "Erro ao alterar senha: " . $e->getMessage();
-            return false;
+            error_log("Erro ao alterar senha: " . $e->getMessage());
+            return "Erro ao alterar a senha do usuário.";
         }
     }
     // metodo de consultara usuario por cpf
@@ -557,6 +652,22 @@ class Usuario extends Conexao
             return false;
         }
     }
+    // Busca dados básicos do usuário por e-mail (usado na personalização do e-mail de recuperação)
+    public function buscarUsuarioPorEmail($email)
+    {
+        $sql = "SELECT id_usuario, nome_usuario, email FROM usuario WHERE email = :email LIMIT 1";
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            $query->bindValue(':email', $email, PDO::PARAM_STR);
+            $query->execute();
+            return $query->fetch(PDO::FETCH_ASSOC) ?: null;
+        } catch (PDOException $e) {
+            error_log("Erro ao buscar usuário por e-mail: " . $e->getMessage());
+            return null;
+        }
+    }
+
     // alterar a senha do usuario em recuperacao de senha
     public function alterarSenhaRecuperacao($email, $senha)
     {
@@ -575,11 +686,251 @@ class Usuario extends Conexao
             $query->bindValue(':senha', password_hash($this->getSenha(), PASSWORD_DEFAULT), PDO::PARAM_STR);
             // Executar a query
             $query->execute();
+
+            // Revoga tokens persistentes do usuário recuperado para maior segurança
+            $dadosUsuario = $this->buscarUsuarioPorEmail($email);
+            if (!empty($dadosUsuario['id_usuario'])) {
+                $this->revogarTodosTokensUsuario((int)$dadosUsuario['id_usuario']);
+            }
             return true;
         } catch (PDOException $e) {
             //print "Erro ao alterar senha";
             error_log("Erro ao alterar senha: " . $e->getMessage());
             return false;
+        }
+    }
+
+    // =========================================================================
+    // TOKENS DE SESSÃO PERSISTENTE ("MANTER LOGADO")
+    // Utiliza padrão Seletor + Validador (hash SHA-256 no banco) com rotação
+    // automática e revogação ao sair ou alterar a senha.
+    // =========================================================================
+
+    private static $tabelaTokenGarantida = false;
+
+    /**
+     * Garante a existência da tabela auxiliar de tokens de login persistente.
+     */
+    private function garantirTabelaTokenLogin($bd): bool
+    {
+        if (self::$tabelaTokenGarantida) {
+            return true;
+        }
+        try {
+            $sql = "CREATE TABLE IF NOT EXISTS usuario_token_login (
+                        id_token INT AUTO_INCREMENT PRIMARY KEY,
+                        id_usuario INT NOT NULL,
+                        seletor VARCHAR(32) NOT NULL UNIQUE,
+                        validador_hash CHAR(64) NOT NULL,
+                        expira_em DATETIME NOT NULL,
+                        criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        INDEX idx_token_usuario (id_usuario),
+                        INDEX idx_token_expira (expira_em)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+            $bd->exec($sql);
+            self::$tabelaTokenGarantida = true;
+            return true;
+        } catch (PDOException $e) {
+            error_log("Erro ao garantir tabela usuario_token_login: " . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Cria um token persistente seguro para o usuário e retorna os dados do cookie.
+     *
+     * @param int $id_usuario
+     * @param int $diasValidade
+     * @return array|null ['cookie' => 'seletor:validador', 'expira_ts' => int]
+     */
+    public function criarTokenManterLogado($id_usuario, $diasValidade = 30)
+    {
+        try {
+            $bd = $this->conectarBanco();
+            if (!$this->garantirTabelaTokenLogin($bd)) {
+                return null;
+            }
+
+            // Limpeza oportuna de tokens expirados
+            $bd->exec("DELETE FROM usuario_token_login WHERE expira_em < NOW()");
+
+            $seletor = bin2hex(random_bytes(12));   // 24 caracteres hex
+            $validador = bin2hex(random_bytes(32)); // 64 caracteres hex
+            $validadorHash = hash('sha256', $validador);
+            $expiraTs = time() + ($diasValidade * 86400);
+            $expiraEm = date('Y-m-d H:i:s', $expiraTs);
+
+            $sql = "INSERT INTO usuario_token_login (id_usuario, seletor, validador_hash, expira_em)
+                    VALUES (:id_usuario, :seletor, :validador_hash, :expira_em)";
+            $query = $bd->prepare($sql);
+            $query->bindValue(':id_usuario', (int)$id_usuario, PDO::PARAM_INT);
+            $query->bindValue(':seletor', $seletor, PDO::PARAM_STR);
+            $query->bindValue(':validador_hash', $validadorHash, PDO::PARAM_STR);
+            $query->bindValue(':expira_em', $expiraEm, PDO::PARAM_STR);
+            $query->execute();
+
+            return [
+                'cookie'    => $seletor . ':' . $validador,
+                'expira_ts' => $expiraTs,
+            ];
+        } catch (Exception $e) {
+            error_log("Erro ao criar token Manter logado: " . $e->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Valida o cookie "Manter logado", retorna os dados do usuário e rotaciona o validador.
+     *
+     * @param string $cookieValor Formato "seletor:validador"
+     * @param int $diasValidade
+     * @return array|null
+     */
+    public function validarERotacionarTokenManterLogado($cookieValor, $diasValidade = 30)
+    {
+        if (!is_string($cookieValor) || strpos($cookieValor, ':') === false) {
+            return null;
+        }
+        $partes = explode(':', $cookieValor, 2);
+        $seletor = $partes[0] ?? '';
+        $validador = $partes[1] ?? '';
+
+        if (!preg_match('/^[a-f0-9]{16,32}$/', $seletor) || !preg_match('/^[a-f0-9]{32,128}$/', $validador)) {
+            return null;
+        }
+
+        try {
+            $bd = $this->conectarBanco();
+            if (!$this->garantirTabelaTokenLogin($bd)) {
+                return null;
+            }
+
+            $sql = "SELECT t.id_token, t.id_usuario, t.validador_hash, t.expira_em,
+                           u.nome_usuario, pu.perfil_usuario
+                    FROM usuario_token_login AS t
+                    INNER JOIN usuario AS u ON u.id_usuario = t.id_usuario
+                    LEFT JOIN perfil_usuario AS pu ON u.id_perfil = pu.id_perfil
+                    WHERE t.seletor = :seletor
+                      AND t.expira_em >= NOW()
+                    LIMIT 1";
+            $query = $bd->prepare($sql);
+            $query->bindValue(':seletor', $seletor, PDO::PARAM_STR);
+            $query->execute();
+            $registro = $query->fetch(PDO::FETCH_ASSOC);
+
+            if (empty($registro) || empty($registro['perfil_usuario'])) {
+                return null;
+            }
+
+            $hashRecebido = hash('sha256', $validador);
+            if (!hash_equals($registro['validador_hash'], $hashRecebido)) {
+                // Possível reutilização/violação: remove o seletor comprometido
+                $this->revogarTokenPorSeletor($seletor);
+                return null;
+            }
+
+            // Rotação segura do validador mantendo o mesmo registro
+            $novoValidador = bin2hex(random_bytes(32));
+            $novoHash = hash('sha256', $novoValidador);
+            $novoExpiraTs = time() + ($diasValidade * 86400);
+            $novoExpiraEm = date('Y-m-d H:i:s', $novoExpiraTs);
+
+            $sqlUpdate = "UPDATE usuario_token_login
+                          SET validador_hash = :validador_hash, expira_em = :expira_em
+                          WHERE id_token = :id_token";
+            $qUpdate = $bd->prepare($sqlUpdate);
+            $qUpdate->bindValue(':validador_hash', $novoHash, PDO::PARAM_STR);
+            $qUpdate->bindValue(':expira_em', $novoExpiraEm, PDO::PARAM_STR);
+            $qUpdate->bindValue(':id_token', (int)$registro['id_token'], PDO::PARAM_INT);
+            $qUpdate->execute();
+
+            $primeiroNome = explode(' ', trim($registro['nome_usuario']))[0];
+
+            return [
+                'validado'   => true,
+                'id_usuario' => (int)$registro['id_usuario'],
+                'nome'       => $primeiroNome,
+                'perfil'     => $registro['perfil_usuario'],
+                'cookie'     => $seletor . ':' . $novoValidador,
+                'expira_ts'  => $novoExpiraTs,
+            ];
+        } catch (Exception $e) {
+            error_log("Erro ao validar token Manter logado: " . $e->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Revoga um token específico a partir do valor do cookie.
+     */
+    public function revogarTokenManterLogado($cookieValor): void
+    {
+        if (!is_string($cookieValor) || strpos($cookieValor, ':') === false) {
+            return;
+        }
+        $seletor = explode(':', $cookieValor, 2)[0] ?? '';
+        $this->revogarTokenPorSeletor($seletor);
+    }
+
+    /**
+     * Remove um token específico pelo seletor.
+     */
+    private function revogarTokenPorSeletor($seletor): void
+    {
+        if (!is_string($seletor) || $seletor === '') {
+            return;
+        }
+        try {
+            $bd = $this->conectarBanco();
+            if (!$this->garantirTabelaTokenLogin($bd)) {
+                return;
+            }
+            $query = $bd->prepare("DELETE FROM usuario_token_login WHERE seletor = :seletor");
+            $query->bindValue(':seletor', $seletor, PDO::PARAM_STR);
+            $query->execute();
+        } catch (PDOException $e) {
+            error_log("Erro ao revogar token por seletor: " . $e->getMessage());
+        }
+    }
+
+    /**
+     * Revoga todos os tokens persistentes de um usuário (usado ao trocar/recuperar senha).
+     */
+    public function revogarTodosTokensUsuario($id_usuario): void
+    {
+        try {
+            $bd = $this->conectarBanco();
+            if (!$this->garantirTabelaTokenLogin($bd)) {
+                return;
+            }
+            $query = $bd->prepare("DELETE FROM usuario_token_login WHERE id_usuario = :id_usuario");
+            $query->bindValue(':id_usuario', (int)$id_usuario, PDO::PARAM_INT);
+            $query->execute();
+        } catch (PDOException $e) {
+            error_log("Erro ao revogar todos os tokens do usuário: " . $e->getMessage());
+        }
+    }
+
+    // Busca dinâmica leve para autocomplete de usuários (LIMIT 25)
+    public function consultarUsuarioDinamico($termo)
+    {
+        $sql = "SELECT u.id_usuario, u.nome_usuario, u.email, p.perfil_usuario
+                FROM usuario AS u
+                LEFT JOIN perfil_usuario AS p ON u.id_perfil = p.id_perfil
+                WHERE u.nome_usuario LIKE :termo
+                   OR u.email LIKE :termo
+                   OR u.cpf LIKE :termo
+                ORDER BY u.nome_usuario ASC
+                LIMIT 25";
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            $query->bindValue(':termo', '%' . $termo . '%', PDO::PARAM_STR);
+            $query->execute();
+            return $query->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            error_log("Erro na busca dinâmica de usuário: " . $e->getMessage());
+            return [];
         }
     }
 }

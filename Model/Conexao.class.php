@@ -13,11 +13,22 @@ class Conexao
     private $password;
     private $link = null;
 
+    // Conexão PDO compartilhada durante o ciclo de vida da requisição HTTP
+    // Evita múltiplos handshakes TCP/MySQL quando vários Models executam consultas
+    private static $conexaoCompartilhada = null;
+    private static $chaveConexaoAtiva = null;
+    private static $usuarioAuditoriaAtual = null;
+
     // Detecta automaticamente o ambiente (local ou online)
     private function ambiente()
     {
-        // detecção de conexão de teste ( servidoor e porta)
-        if (!isset($_SERVER['SERVER_NAME']) || in_array($_SERVER['SERVER_NAME'], ['localhost', '127.0.0.1'])) {
+        // detecção de ambiente de desenvolvimento (localhost, Docker ou APP_ENV=development)
+        $appEnv = getenv('APP_ENV') ?: ($_ENV['APP_ENV'] ?? '');
+        if (
+            $appEnv === 'development' ||
+            !isset($_SERVER['SERVER_NAME']) ||
+            in_array($_SERVER['SERVER_NAME'], ['localhost', '127.0.0.1', 'sgha_app'])
+        ) {
             return 'local';
         } else {
             return 'online';
@@ -30,53 +41,68 @@ class Conexao
         $ambiente = $this->ambiente();
         // local {Ambiente de Teste}
         if ($ambiente === 'local') {
-            $this->host = getenv('DB_HOST');
-            $this->dbname = getenv('DB_NAME');
-            $this->user = getenv('DB_USER');
-            $this->password = getenv('DB_PASS');
+            $this->host = getenv('DB_HOST') ?: ($_ENV['DB_HOST'] ?? '');
+            $this->dbname = getenv('DB_NAME') ?: ($_ENV['DB_NAME'] ?? '');
+            $this->user = getenv('DB_USER') ?: ($_ENV['DB_USER'] ?? '');
+            $this->password = getenv('DB_PASS') !== false ? getenv('DB_PASS') : ($_ENV['DB_PASS'] ?? '');
         } else {
-            // Online {Ambiente de Podução}
-            $this->host = getenv('DB_HOSTProduction');
-            $this->dbname = getenv('DB_NAMEProduction');
-            $this->user = getenv('DB_USERProduction');
-            $this->password = getenv('DB_PASSProduction');
+            // Online {Ambiente de Produção}
+            $this->host = getenv('DB_HOSTProduction') ?: ($_ENV['DB_HOSTProduction'] ?? (getenv('DB_HOSTPRoduction') ?: ($_ENV['DB_HOSTPRoduction'] ?? '')));
+            $this->dbname = getenv('DB_NAMEProduction') ?: ($_ENV['DB_NAMEProduction'] ?? '');
+            $this->user = getenv('DB_USERProduction') ?: ($_ENV['DB_USERProduction'] ?? '');
+            $this->password = getenv('DB_PASSProduction') !== false ? getenv('DB_PASSProduction') : ($_ENV['DB_PASSProduction'] ?? '');
         }
     }
 
-    // Método principal de conexão
+    // Método principal de conexão (reutiliza a instância PDO na mesma requisição)
     public function conectarBanco()
     {
         try {
             // Configura banco conforme ambiente
             $this->configurarBanco();
 
-            // Inicia sessão se ainda não estiver iniciada
-            if (session_status() === PHP_SESSION_NONE) {
+            // Só inicia sessão se ainda não houver dados carregados e os cabeçalhos não tiverem sido enviados
+            // (Evita reabrir e travar o arquivo de sessão após session_write_close() em requisições AJAX somente leitura)
+            if (session_status() === PHP_SESSION_NONE && !isset($_SESSION) && !headers_sent()) {
                 session_start();
             }
 
-            // Cria conexão PDO
-            $this->link = new PDO(
-                "mysql:host={$this->host};dbname={$this->dbname};charset=utf8mb4",
-                $this->user,
-                $this->password,
-                [
-                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                ]
-            );
+            $chaveAtual = $this->host . '|' . $this->dbname . '|' . $this->user;
 
-            // Se houver usuário logado na sessão
-            if (!empty($_SESSION['id_usuario'])) {
+            // Reutiliza conexão já estabelecida nesta requisição se os parâmetros forem idênticos
+            if (self::$conexaoCompartilhada instanceof PDO && self::$chaveConexaoAtiva === $chaveAtual) {
+                $this->link = self::$conexaoCompartilhada;
+            } else {
+                // Cria conexão PDO única para a requisição
+                $this->link = new PDO(
+                    "mysql:host={$this->host};dbname={$this->dbname};charset=utf8mb4",
+                    $this->user,
+                    $this->password,
+                    [
+                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                    ]
+                );
+                self::$conexaoCompartilhada = $this->link;
+                self::$chaveConexaoAtiva = $chaveAtual;
+                self::$usuarioAuditoriaAtual = null;
+            }
+
+            // Se houver usuário logado na sessão, define o usuário de auditoria apenas quando necessário
+            $idUsuarioSessao = !empty($_SESSION['id_usuario']) ? (int)$_SESSION['id_usuario'] : null;
+            if ($idUsuarioSessao !== null && self::$usuarioAuditoriaAtual !== $idUsuarioSessao) {
                 $stmt = $this->link->prepare("SELECT SETAR_USUARIO(:id_usuario)");
-                $stmt->bindValue(':id_usuario', $_SESSION['id_usuario'], PDO::PARAM_INT);
+                $stmt->bindValue(':id_usuario', $idUsuarioSessao, PDO::PARAM_INT);
                 $stmt->execute();
+                self::$usuarioAuditoriaAtual = $idUsuarioSessao;
             }
 
             return $this->link;
         } catch (PDOException $e) {
             error_log("Erro ao conectar ao banco de dados ({$this->dbname}): " . $e->getMessage());
-            print "Erro ao conectar ao banco de dados" . $e->getMessage();
+            if (!defined('IS_API_CALL') || IS_API_CALL !== true) {
+                print "Erro ao conectar ao banco de dados: " . $e->getMessage();
+            }
             return false;
         }
     }

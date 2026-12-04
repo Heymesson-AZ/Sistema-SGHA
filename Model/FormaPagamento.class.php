@@ -90,7 +90,7 @@ class FormaPagamento extends Conexao
             $sqlCheck = "SELECT COUNT(*) AS quantidade FROM pedido WHERE id_forma_pagamento = :id_forma_pagamento";
             $bd = $this->conectarBanco();
             $queryCheck = $bd->prepare($sqlCheck);
-            $queryCheck->bindParam(':id_forma_pagamento', $this->getIdFormaPagamento(), PDO::PARAM_INT);
+            $queryCheck->bindValue(':id_forma_pagamento', $this->getIdFormaPagamento(), PDO::PARAM_INT);
             $queryCheck->execute();
             $resultadoCheck = $queryCheck->fetch(PDO::FETCH_OBJ);
 
@@ -104,7 +104,7 @@ class FormaPagamento extends Conexao
             // Se não estiver em uso, excluir
             $sql = "DELETE FROM forma_pagamento WHERE id_forma_pagamento = :id_forma_pagamento";
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_forma_pagamento', $this->getIdFormaPagamento(), PDO::PARAM_INT);
+            $query->bindValue(':id_forma_pagamento', $this->getIdFormaPagamento(), PDO::PARAM_INT);
             $query->execute();
 
             return [
@@ -119,8 +119,29 @@ class FormaPagamento extends Conexao
         }
     }
 
-    // metodo de cosultar forma de pagamento
-    public function consultarFormaPagamento($descricao)
+    // Conta total de formas de pagamento para paginação "Carregar mais"
+    public function contarFormasPagamento($descricao = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM forma_pagamento";
+        if (!empty($descricao)) {
+            $sql .= " WHERE descricao LIKE :descricao";
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if (!empty($descricao)) {
+                $query->bindValue(":descricao", "%" . $descricao . "%", PDO::PARAM_STR);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (Exception $e) {
+            error_log("Erro ao contar formas de pagamento: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // metodo de cosultar forma de pagamento (com suporte opcional a LIMIT/OFFSET)
+    public function consultarFormaPagamento($descricao, $limite = null, $offset = 0)
     {
         // Armazena o valor recebido no atributo da classe
         $this->setDescricao($descricao);
@@ -133,6 +154,12 @@ class FormaPagamento extends Conexao
             $sql .= " WHERE descricao LIKE :descricao";
         }
 
+        $sql .= " ORDER BY descricao ASC";
+
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -141,6 +168,10 @@ class FormaPagamento extends Conexao
             if (!empty($this->getDescricao())) {
                 $query->bindValue(":descricao", "%" . $this->getDescricao() . "%", PDO::PARAM_STR);
             }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(":limite", (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(":offset", max(0, (int)$offset), PDO::PARAM_INT);
+            }
             $query->execute();
             // Retorna todos os resultados encontrados
             $resultados = $query->fetchAll(PDO::FETCH_OBJ);
@@ -148,6 +179,26 @@ class FormaPagamento extends Conexao
         } catch (Exception $e) {
             error_log("Erro ao consultar forma de pagamento: " . $e->getMessage());
             return false;
+        }
+    }
+
+    // Busca dinâmica leve para autocomplete de formas de pagamento (LIMIT 25)
+    public function consultarFormaPagamentoDinamico($termo)
+    {
+        $sql = "SELECT id_forma_pagamento, descricao
+                FROM forma_pagamento
+                WHERE descricao LIKE :termo
+                ORDER BY descricao ASC
+                LIMIT 25";
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            $query->bindValue(':termo', '%' . $termo . '%', PDO::PARAM_STR);
+            $query->execute();
+            return $query->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            error_log("Erro na busca dinâmica de forma de pagamento: " . $e->getMessage());
+            return [];
         }
     }
 }

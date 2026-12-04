@@ -107,7 +107,9 @@ class Fornecedor extends Conexao
             $this->pdo->commit();
             return true;
         } catch (Exception $e) {
-            $this->pdo->rollBack();
+            if ($this->pdo && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
             error_log("Erro ao cadastrar fornecedor: " . $e->getMessage());
             return false;
         }
@@ -206,7 +208,9 @@ class Fornecedor extends Conexao
             $this->pdo->commit();
             return true;
         } catch (Exception $e) {
-            $this->pdo->rollBack();
+            if ($this->pdo && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
             error_log("Erro ao alterar fornecedor: " . $e->getMessage());
             return false;
         }
@@ -216,8 +220,9 @@ class Fornecedor extends Conexao
         try {
             // verificar se o fornecedor tem produtos vinculados
             $sqlCheck = "SELECT COUNT(*) AS quantidade FROM produto WHERE id_fornecedor = :id_fornecedor";
-            $queryCheck = $this->conectarBanco()->prepare($sqlCheck);
-            $queryCheck->bindParam(':id_fornecedor', $id_fornecedor, PDO::PARAM_INT);
+            $bd = $this->conectarBanco();
+            $queryCheck = $bd->prepare($sqlCheck);
+            $queryCheck->bindValue(':id_fornecedor', $id_fornecedor, PDO::PARAM_INT);
             $queryCheck->execute();
             $resultadoCheck = $queryCheck->fetch(PDO::FETCH_OBJ);
 
@@ -231,9 +236,8 @@ class Fornecedor extends Conexao
 
             // query sql para excluir o fornecedor no banco de dados
             $sql = "DELETE FROM fornecedor WHERE id_fornecedor = :id_fornecedor";
-            $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_fornecedor', $id_fornecedor, PDO::PARAM_INT);
+            $query->bindValue(':id_fornecedor', $id_fornecedor, PDO::PARAM_INT);
             $query->execute();
 
             return [
@@ -241,16 +245,47 @@ class Fornecedor extends Conexao
                 'mensagem' => "Fornecedor excluído com sucesso."
             ];
         } catch (Exception $e) {
-            // Se der algum erro de banco
+            error_log("Erro ao excluir fornecedor: " . $e->getMessage());
             return [
                 'sucesso' => false,
-                'mensagem' => "Erro ao excluir fornecedor: "
+                'mensagem' => "Erro ao excluir fornecedor."
             ];
         }
     }
 
-    // metodo de consultar fornecedor
-    public function consultarFornecedor($razao_social = null, $cnpj_fornecedor = null)
+    // Conta total de fornecedores para paginação "Carregar mais"
+    public function contarFornecedores($razao_social = null, $cnpj_fornecedor = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM fornecedor AS f";
+        $condicoes = [];
+        if (!empty($razao_social)) {
+            $condicoes[] = "f.razao_social LIKE :razao_social";
+        }
+        if (!empty($cnpj_fornecedor)) {
+            $condicoes[] = "f.cnpj_fornecedor LIKE :cnpj_fornecedor";
+        }
+        if ($condicoes) {
+            $sql .= " WHERE " . implode(" AND ", $condicoes);
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if (!empty($razao_social)) {
+                $query->bindValue(":razao_social", "%" . $razao_social . "%", PDO::PARAM_STR);
+            }
+            if (!empty($cnpj_fornecedor)) {
+                $query->bindValue(":cnpj_fornecedor", "%" . $cnpj_fornecedor . "%", PDO::PARAM_STR);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar fornecedores: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // metodo de consultar fornecedor (com suporte opcional a LIMIT/OFFSET)
+    public function consultarFornecedor($razao_social = null, $cnpj_fornecedor = null, $limite = null, $offset = 0)
     {
         // settar atributos
         $this->setRazaoSocialFornecedor($razao_social);
@@ -290,6 +325,10 @@ class Fornecedor extends Conexao
                 f.email
                 ORDER BY f.razao_social ASC";
 
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -300,6 +339,10 @@ class Fornecedor extends Conexao
             }
             if (!empty($this->getCnpjFornecedor())) {
                 $query->bindValue(":cnpj_fornecedor", "%" . $this->getCnpjFornecedor() . "%", PDO::PARAM_STR);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(":limite", (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(":offset", max(0, (int)$offset), PDO::PARAM_INT);
             }
 
             $query->execute();
@@ -316,7 +359,7 @@ class Fornecedor extends Conexao
         // settar os atributos
         $this->setCnpjFornecedor($cnpj_fornecedor);
         // query sql para buscar o fornecedor no banco de dados
-        $sql = "SELECT * FROM fornecedor WHERE cnpj_fornecedor = :cnpj_fornecedor";
+        $sql = "SELECT COUNT(*) AS quantidade FROM fornecedor WHERE cnpj_fornecedor = :cnpj_fornecedor";
         try {
             // Conectar ao banco
             $bd = $this->conectarBanco();
@@ -329,32 +372,29 @@ class Fornecedor extends Conexao
             // Retorna o resultado
             $resultado = $query->fetch(PDO::FETCH_OBJ);
             // Captura o resultado da consulta e atribui a variável (quantidade)
-            $quantidade = $resultado->quantidade;
-            // Verifica se existe pelo menos um registro no banco
-            // Se a quantidade for igual a 1, retorna true, caso contrário, retorna false
-            if ($quantidade == 1) {
-                return true;
-            } else {
-                return false;
-            }
+            $quantidade = $resultado ? (int)$resultado->quantidade : 0;
+            return $quantidade > 0;
         } catch (PDOException $e) {
             // Em caso de erro
-            print "Erro ao consultar: " . $e->getMessage();
+            error_log("Erro ao consultar fornecedor por CNPJ: " . $e->getMessage());
             return false;
         }
     }
-    // metodo consultar fornecedor dinamico
+    // metodo consultar fornecedor dinamico (LIMIT 25 acelera autocomplete)
     public function consultarFornecedorDinamico($fornecedor)
     {
-        $sql = "SELECT f.id_fornecedor,f.razao_social
-            FROM fornecedor as f
-            WHERE razao_social LIKE :razao_social";
+        $sql = "SELECT f.id_fornecedor, f.razao_social, f.cnpj_fornecedor
+            FROM fornecedor AS f
+            WHERE f.razao_social LIKE :razao_social
+               OR f.cnpj_fornecedor LIKE :razao_social
+            ORDER BY f.razao_social ASC
+            LIMIT 25";
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
             $query->bindValue(':razao_social', "%" . $fornecedor . "%", PDO::PARAM_STR);
             $query->execute();
-            return $query->fetchAll(PDO::FETCH_ASSOC);;
+            return $query->fetchAll(PDO::FETCH_ASSOC);
         } catch (PDOException $e) {
             return false;
         }

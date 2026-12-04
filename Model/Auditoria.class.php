@@ -4,69 +4,13 @@ include_once 'Conexao.class.php';
 
 class Auditoria extends Conexao
 {
-    private $id_auditoria = null;
-    private $tabela = null;
-    private $id_registro = null;
-    private $id_usuario = null;
-    private $acao = null;
-    private $data_hora = null;
-
-    // ===========================
-    // GETTERS E SETTERS (Inalterados)
-    // ===========================
-    public function getIdAuditoria()
-    {
-        return $this->id_auditoria;
-    }
-    public function setIdAuditoria($id_auditoria)
-    {
-        $this->id_auditoria = $id_auditoria;
-    }
-    public function getTabela()
-    {
-        return $this->tabela;
-    }
-    public function setTabela($tabela)
-    {
-        $this->tabela = $tabela;
-    }
-    public function getIdRegistro()
-    {
-        return $this->id_registro;
-    }
-    public function setIdRegistro($id_registro)
-    {
-        $this->id_registro = $id_registro;
-    }
-    public function getIdUsuario()
-    {
-        return $this->id_usuario;
-    }
-    public function setIdUsuario($id_usuario)
-    {
-        $this->id_usuario = $id_usuario;
-    }
-    public function getAcao()
-    {
-        return $this->acao;
-    }
-    public function setAcao($acao)
-    {
-        $this->acao = $acao;
-    }
-    public function getDataHora()
-    {
-        return $this->data_hora;
-    }
-    public function setDataHora($data_hora)
-    {
-        $this->data_hora = $data_hora;
-    }
-
     /**
      * Método central privado para executar todas as consultas de auditoria.
-     * @param array $whereCondicoes - Array com as strings de condição WHERE
-     * @param array $parametros Array com os valores a serem associados aquery.
+     * Consolida os eventos principais e agrupa seus detalhes em memória
+     * para evitar consultas N+1 ao banco de dados.
+     *
+     * @param array $whereCondicoes Array com as strings de condição WHERE
+     * @param array $parametros     Array com os valores a serem associados à query
      */
 
     private function executarConsultaAuditoria($whereCondicoes = [], $parametros = [])
@@ -232,21 +176,5 @@ class Auditoria extends Conexao
         $where = ["a.id_usuario = ?", "a.acao = ?", "a.data_hora BETWEEN ? AND ?"];
         $params = [$id_usuario, $acao, $data_inicio . ' 00:00:00', $data_fim . ' 23:59:59'];
         return $this->executarConsultaAuditoria($where, $params);
-    }
-    /**
-     * Exclui registros de auditoria com mais de 6 meses.
-     */
-    public function excluirAntigos()
-    {
-        $sql = "DELETE FROM Auditoria WHERE data_hora < DATE_SUB(NOW(), INTERVAL 6 MONTH)";
-        try {
-            $bd = $this->conectarBanco();
-            $query = $bd->prepare($sql);
-            $query->execute();
-            return $query->rowCount();
-        } catch (PDOException $e) {
-            print "Erro excluir antigos: " . $e->getMessage();
-            return false;
-        }
     }
 }

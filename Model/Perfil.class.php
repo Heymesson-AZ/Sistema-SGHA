@@ -39,14 +39,13 @@ class Perfil extends Conexao
             // Preparar o sql
             $query = $bd->prepare($sql);
             // Bindar valores
-            $query->bindParam(':perfil_usuario', $this->getPerfilUsuario(), PDO::PARAM_STR);
+            $query->bindValue(':perfil_usuario', $this->getPerfilUsuario(), PDO::PARAM_STR);
             // Executar query
             $query->execute();
             // Retornar true se cadastrado com sucesso
             return true;
         } catch (PDOException $e) {
-            // Caso de erro, printar o erro
-            print "Erro ao cadastrar: " . $e->getMessage();
+            error_log("Erro ao cadastrar perfil: " . $e->getMessage());
             // Retornar false
             return false;
         }
@@ -59,7 +58,7 @@ class Perfil extends Conexao
 
         $perfilUsado = $this->verificarUsoPerfil($this->getIdPerfil());
 
-        if ($perfilUsado > 0) {
+        if ($perfilUsado === false || $perfilUsado > 0) {
             return false;
         }
 
@@ -72,30 +71,29 @@ class Perfil extends Conexao
             // Preparar o sql
             $query = $bd->prepare($sql);
             // Bindar valores
-            $query->bindParam(':id_perfil', $this->getIdPerfil(), PDO::PARAM_INT);
+            $query->bindValue(':id_perfil', $this->getIdPerfil(), PDO::PARAM_INT);
             // Executar query
             $query->execute();
             // Retornar true se excluído com sucesso
             return true;
         } catch (PDOException $e) {
+            error_log("Erro ao excluir perfil: " . $e->getMessage());
             // Retornar false
             return false;
         }
     }
     private function verificarUsoPerfil($id_perfil)
     {
-        // IMPORTANTE: Substitua 'sua_tabela' pelo nome da tabela que usa a cor (ex: produtos, veiculos)
-        // e 'id_cor_fk' pelo nome da coluna de chave estrangeira correspondente.
-        $sql = "SELECT COUNT(*) FROM usuario WHERE id_perfil = :id_cor";
+        $sql = "SELECT COUNT(*) FROM usuario WHERE id_perfil = :id_perfil";
 
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_cor', $id_perfil, PDO::PARAM_INT);
+            $query->bindValue(':id_perfil', $id_perfil, PDO::PARAM_INT);
             $query->execute();
             return $query->fetchColumn(); // Retorna a contagem
         } catch (PDOException $e) {
-            print "Erro ao verificar uso da cor: " . $e->getMessage();
+            error_log("Erro ao verificar uso do perfil: " . $e->getMessage());
             return false;
         }
     }
@@ -114,41 +112,70 @@ class Perfil extends Conexao
             // Preparar o sql
             $query = $bd->prepare($sql);
             // Bindar valores
-            $query->bindParam(':id_perfil', $this->getIdPerfil(), PDO::PARAM_INT);
-            $query->bindParam(':perfil_usuario', $this->getPerfilUsuario(), PDO::PARAM_STR);
+            $query->bindValue(':id_perfil', $this->getIdPerfil(), PDO::PARAM_INT);
+            $query->bindValue(':perfil_usuario', $this->getPerfilUsuario(), PDO::PARAM_STR);
             // Executar query
             $query->execute();
             // Retornar true se atualizado com sucesso
             return true;
         } catch (PDOException $e) {
-            // Caso de erro, printar o erro
-            print "Erro ao atualizar: " . $e->getMessage();
+            error_log("Erro ao atualizar perfil: " . $e->getMessage());
             // Retornar false
             return false;
         }
     }
-    // Método para consultara perfis
-    public function consultarPerfil($perfil_usuario)
+    // Conta total de perfis para paginação "Carregar mais"
+    public function contarPerfis($perfil_usuario = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM perfil_usuario WHERE 1=1";
+        if ($perfil_usuario !== null && $perfil_usuario !== '') {
+            $sql .= " AND perfil_usuario LIKE :perfil_usuario";
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if ($perfil_usuario !== null && $perfil_usuario !== '') {
+                $query->bindValue(':perfil_usuario', "%" . $perfil_usuario . "%", PDO::PARAM_STR);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar perfis: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // Método para consultara perfis (com suporte opcional a LIMIT/OFFSET)
+    public function consultarPerfil($perfil_usuario, $limite = null, $offset = 0)
     {
         // Setar o atributo
         $this->setPerfilUsuario($perfil_usuario);
         // Montar query inicial
         $sql = "SELECT * FROM perfil_usuario WHERE 1=1";
         // Filtro
-        if ($perfil_usuario !== null) {
+        if ($perfil_usuario !== null && $perfil_usuario !== '') {
             $sql .= " AND perfil_usuario LIKE :perfil_usuario";
         }
         // ordenar
         $sql .= " ORDER BY id_perfil ASC";
+
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             // Conectar ao banco
             $bd = $this->conectarBanco();
             // Preparar a query
             $query = $bd->prepare($sql);
             // Bindar valores
-            if ($perfil_usuario !== null) {
+            if ($perfil_usuario !== null && $perfil_usuario !== '') {
                 $perfil_usuario = "%" . $perfil_usuario . "%";
                 $query->bindParam(':perfil_usuario', $perfil_usuario, PDO::PARAM_STR);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(':limite', (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(':offset', max(0, (int)$offset), PDO::PARAM_INT);
             }
             // Executar query
             $query->execute();
@@ -159,6 +186,26 @@ class Perfil extends Conexao
             // Em caso de erro
             print "Erro ao consultar: " . $e->getMessage();
             return false;
+        }
+    }
+
+    // Busca dinâmica leve para autocomplete de perfis de usuário (LIMIT 25)
+    public function consultarPerfilDinamico($termo)
+    {
+        $sql = "SELECT id_perfil, perfil_usuario
+                FROM perfil_usuario
+                WHERE perfil_usuario LIKE :termo
+                ORDER BY perfil_usuario ASC
+                LIMIT 25";
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            $query->bindValue(':termo', '%' . $termo . '%', PDO::PARAM_STR);
+            $query->execute();
+            return $query->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            error_log("Erro na busca dinâmica de perfil: " . $e->getMessage());
+            return [];
         }
     }
 }

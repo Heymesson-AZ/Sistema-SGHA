@@ -35,11 +35,11 @@ class TipoProduto extends Conexao
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_tipo_produto', $id_tipo_produto, PDO::PARAM_INT);
+            $query->bindValue(':id_tipo_produto', $id_tipo_produto, PDO::PARAM_INT);
             $query->execute();
             return $query->fetchColumn(); // Retorna a contagem (0 ou mais)
         } catch (PDOException $e) {
-            print "Erro ao verificar uso do tipo de produto: " . $e->getMessage();
+            error_log("Erro ao verificar uso do tipo de produto: " . $e->getMessage());
             return false;
         }
     }
@@ -51,11 +51,11 @@ class TipoProduto extends Conexao
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':nome_tipo', $this->getNomeTipo(), PDO::PARAM_STR);
+            $query->bindValue(':nome_tipo', $this->getNomeTipo(), PDO::PARAM_STR);
             $query->execute();
             return true;
         } catch (PDOException $e) {
-            print "Erro ao cadastrar tipo: " . $e->getMessage();
+            error_log("Erro ao cadastrar tipo: " . $e->getMessage());
             return false;
         }
     }
@@ -68,6 +68,13 @@ class TipoProduto extends Conexao
             // 1. Verificar se o tipo de produto está em uso
             $emUso = $this->verificarUsoTipoProduto($this->getIdTipoProduto());
 
+            if ($emUso === false) {
+                return [
+                    'sucesso' => false,
+                    'mensagem' => "Erro ao verificar vínculo do tipo de produto."
+                ];
+            }
+
             if ($emUso > 0) {
                 return [
                     'sucesso' => false,
@@ -79,7 +86,7 @@ class TipoProduto extends Conexao
             $sql = "DELETE FROM tipo_produto WHERE id_tipo_produto = :id_tipo_produto";
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_tipo_produto', $this->getIdTipoProduto(), PDO::PARAM_INT);
+            $query->bindValue(':id_tipo_produto', $this->getIdTipoProduto(), PDO::PARAM_INT);
             $query->execute();
 
             return [
@@ -87,10 +94,10 @@ class TipoProduto extends Conexao
                 'mensagem' => "Tipo de produto excluído com sucesso."
             ];
         } catch (PDOException $e) {
-            // Em caso de erro na consulta ou exclusão
+            error_log("Erro ao excluir tipo de produto: " . $e->getMessage());
             return [
                 'sucesso' => false,
-                'mensagem' => "Erro ao excluir tipo de produto: " . $e->getMessage()
+                'mensagem' => "Erro ao excluir tipo de produto."
             ];
         }
     }
@@ -103,17 +110,38 @@ class TipoProduto extends Conexao
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
-            $query->bindParam(':id_tipo_produto', $this->getIdTipoProduto(), PDO::PARAM_INT);
-            $query->bindParam(':nome_tipo', $this->getNomeTipo(), PDO::PARAM_STR);
+            $query->bindValue(':id_tipo_produto', $this->getIdTipoProduto(), PDO::PARAM_INT);
+            $query->bindValue(':nome_tipo', $this->getNomeTipo(), PDO::PARAM_STR);
             $query->execute();
             return true;
         } catch (PDOException $e) {
-            print "Erro ao alterar tipo: " . $e->getMessage();
+            error_log("Erro ao alterar tipo: " . $e->getMessage());
             return false;
         }
     }
-    // Método para consultar tipos de produto
-    public function consultarTipo($nome_tipo = null)
+    // Conta total de tipos de produto para paginação "Carregar mais"
+    public function contarTipos($nome_tipo = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM tipo_produto WHERE 1=1";
+        if ($nome_tipo !== null && !empty($nome_tipo)) {
+            $sql .= " AND nome_tipo LIKE :nome_tipo";
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if ($nome_tipo !== null && !empty($nome_tipo)) {
+                $query->bindValue(':nome_tipo', "%" . $nome_tipo . "%", PDO::PARAM_STR);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar tipos: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // Método para consultar tipos de produto (com suporte opcional a LIMIT/OFFSET)
+    public function consultarTipo($nome_tipo = null, $limite = null, $offset = 0)
     {
         // É uma boa prática listar as colunas em vez de usar SELECT *
         $sql = "SELECT id_tipo_produto, nome_tipo FROM tipo_produto WHERE 1=1";
@@ -126,6 +154,10 @@ class TipoProduto extends Conexao
         // Altera a ordenação para o campo do nome
         $sql .= " ORDER BY nome_tipo ASC";
 
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -134,6 +166,10 @@ class TipoProduto extends Conexao
             if ($nome_tipo !== null && !empty($nome_tipo)) {
                 $termo_busca = "%" . $nome_tipo . "%";
                 $query->bindParam(':nome_tipo', $termo_busca, PDO::PARAM_STR);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(':limite', (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(':offset', max(0, (int)$offset), PDO::PARAM_INT);
             }
 
             $query->execute();

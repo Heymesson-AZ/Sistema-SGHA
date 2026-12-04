@@ -79,8 +79,45 @@ class Cliente extends Conexao
         $this->limite_credito = $limite_credito;
     }
 
-    // método de consultar cliente
-    public function consultarCliente($nome_fantasia, $razao_social, $cnpj_cliente)
+    // Conta o total de clientes para paginação "Carregar mais"
+    public function contarClientes($nome_fantasia = null, $razao_social = null, $cnpj_cliente = null): int
+    {
+        $sql = "SELECT COUNT(*) FROM cliente AS cl";
+        $condicoes = [];
+        if (!empty($nome_fantasia)) {
+            $condicoes[] = "cl.nome_fantasia LIKE :nome_fantasia";
+        }
+        if (!empty($razao_social)) {
+            $condicoes[] = "cl.razao_social LIKE :razao_social";
+        }
+        if (!empty($cnpj_cliente)) {
+            $condicoes[] = "cl.cnpj_cliente LIKE :cnpj_cliente";
+        }
+        if ($condicoes) {
+            $sql .= " WHERE " . implode(" AND ", $condicoes);
+        }
+        try {
+            $bd = $this->conectarBanco();
+            $query = $bd->prepare($sql);
+            if (!empty($nome_fantasia)) {
+                $query->bindValue(":nome_fantasia", "%" . $nome_fantasia . "%", PDO::PARAM_STR);
+            }
+            if (!empty($razao_social)) {
+                $query->bindValue(":razao_social", "%" . $razao_social . "%", PDO::PARAM_STR);
+            }
+            if (!empty($cnpj_cliente)) {
+                $query->bindValue(":cnpj_cliente", "%" . $cnpj_cliente . "%", PDO::PARAM_STR);
+            }
+            $query->execute();
+            return (int)$query->fetchColumn();
+        } catch (PDOException $e) {
+            error_log("Erro ao contar clientes: " . $e->getMessage());
+            return 0;
+        }
+    }
+
+    // método de consultar cliente (com suporte opcional a LIMIT/OFFSET para carregamento progressivo)
+    public function consultarCliente($nome_fantasia, $razao_social, $cnpj_cliente, $limite = null, $offset = 0)
     {
         // settar os atributos
         $this->setNomeFantasia($nome_fantasia);
@@ -144,6 +181,10 @@ class Cliente extends Conexao
                 e.complemento
                 ORDER BY cl.nome_fantasia ASC";
 
+        if ($limite !== null && (int)$limite > 0) {
+            $sql .= " LIMIT :limite OFFSET :offset";
+        }
+
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -157,6 +198,10 @@ class Cliente extends Conexao
             }
             if (!empty($this->getCnpjCliente())) {
                 $query->bindValue(":cnpj_cliente", "%" . $this->getCnpjCliente() . "%", PDO::PARAM_STR);
+            }
+            if ($limite !== null && (int)$limite > 0) {
+                $query->bindValue(":limite", (int)$limite, PDO::PARAM_INT);
+                $query->bindValue(":offset", max(0, (int)$offset), PDO::PARAM_INT);
             }
 
             $query->execute();
@@ -196,7 +241,7 @@ class Cliente extends Conexao
             $this->pdo->beginTransaction();
 
             // --- Inserir cliente ---
-            $sql = "INSERT INTO cliente (nome_representante, razao_social, nome_fantasia, cnpj_cliente, email, limite_credito) 
+            $sql = "INSERT INTO cliente (nome_representante, razao_social, nome_fantasia, cnpj_cliente, email, limite_credito)
                 VALUES (:nome_representante, :razao_social, :nome_fantasia, :cnpj_cliente, :email, :limite_credito);";
             $query = $this->pdo->prepare($sql);
             $query->bindValue(":nome_representante", $this->getNomeRepresentante(), PDO::PARAM_STR);
@@ -262,8 +307,10 @@ class Cliente extends Conexao
             $this->pdo->commit();
             return true;
         } catch (Exception $e) {
-            $this->pdo->rollBack();
-            print("Erro ao cadastrar cliente: " . $e->getMessage());
+            if ($this->pdo && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            error_log("Erro ao cadastrar cliente: " . $e->getMessage());
             return false;
         }
     }
@@ -316,8 +363,8 @@ class Cliente extends Conexao
             $query->execute();
 
             // --- Buscar os telefones atuais ---
-            $sqlFones = "SELECT id_telefone, numero 
-                     FROM telefone_cliente 
+            $sqlFones = "SELECT id_telefone, numero
+                     FROM telefone_cliente
                      WHERE id_cliente = :id_cliente";
             $stmtFones = $this->pdo->prepare($sqlFones);
             $stmtFones->bindValue(":id_cliente", $id_cliente, PDO::PARAM_INT);
@@ -366,8 +413,8 @@ class Cliente extends Conexao
             // --- Excluir telefones que não foram enviados ---
             foreach ($telefonesAtuais as $id_tel => $numero) {
                 if (!in_array($id_tel, $idsEnviados)) {
-                    $sqlDeleteTel = "DELETE FROM telefone_cliente 
-                                 WHERE id_telefone = :id_telefone 
+                    $sqlDeleteTel = "DELETE FROM telefone_cliente
+                                 WHERE id_telefone = :id_telefone
                                  AND id_cliente = :id_cliente";
                     $stmtDeleteTel = $this->pdo->prepare($sqlDeleteTel);
                     $stmtDeleteTel->bindValue(":id_telefone", $id_tel, PDO::PARAM_INT);
@@ -405,7 +452,9 @@ class Cliente extends Conexao
             $this->pdo->commit();
             return true;
         } catch (Exception $e) {
-            $this->pdo->rollBack();
+            if ($this->pdo && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
             error_log("Erro ao alterar cliente: " . $e->getMessage());
             return false;
         }
@@ -432,11 +481,14 @@ class Cliente extends Conexao
     }
     public function consultarClientePedido($cliente)
     {
+        // LIMIT 25 reduz payload de rede e acelera a exibição no autocomplete
         $sql = "SELECT id_cliente, razao_social, nome_fantasia, cnpj_cliente
                 FROM cliente
                 WHERE razao_social LIKE :cliente
                 OR nome_fantasia LIKE :cliente
-                OR cnpj_cliente LIKE :cliente";
+                OR cnpj_cliente LIKE :cliente
+                ORDER BY nome_fantasia ASC
+                LIMIT 25";
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
@@ -460,15 +512,19 @@ class Cliente extends Conexao
             $query->bindValue(":id_cliente", $this->getIdCliente(), PDO::PARAM_INT);
             $query->execute();
             $limite = $query->fetchColumn();
-            if ($valor_totalPedido > $limite) {
+            if ($limite !== false && $valor_totalPedido > (float)$limite) {
                 return [
                     "status" => false,
                     "mensagem" => "Limite de crédito excedido.",
-                    "limite_credito" => $limite,
+                    "limite_credito" => (float)$limite,
                     "valor_total" => $valor_totalPedido,
-                    "excedente" => $valor_totalPedido - $limite
+                    "excedente" => $valor_totalPedido - (float)$limite
                 ];
             }
+            return [
+                "status" => true,
+                "limite_credito" => (float)$limite
+            ];
         } catch (PDOException $e) {
             error_log("Erro ao verificar limite de crédito: " . $e->getMessage());
             return [
@@ -479,28 +535,27 @@ class Cliente extends Conexao
     }
 
     //  verificar se o cliente existe
-    public function verificarCliente($cnpj_cliente)
+    public function verificarCliente($cnpj_cliente, $id_cliente_ignorar = null)
     {
         // settar o atributo
         $this->setCnpjCliente($cnpj_cliente);
-        $sql = "SELECT * FROM cliente WHERE cnpj_cliente = :cnpj_cliente";
+        $sql = "SELECT COUNT(*) AS quantidade FROM cliente WHERE cnpj_cliente = :cnpj_cliente";
+        if (!empty($id_cliente_ignorar)) {
+            $sql .= " AND id_cliente != :id_cliente";
+        }
         try {
             $bd = $this->conectarBanco();
             $query = $bd->prepare($sql);
             $query->bindValue(':cnpj_cliente', $this->getCnpjCliente(), PDO::PARAM_STR);
-            $query->execute();
-            // Retorna o resultado
-            $resultado = $query->fetch(PDO::FETCH_OBJ);
-            // Captura o resultado da consulta e atribui a variável (quantidade)
-            $quantidade = $resultado->quantidade;
-            // Verifica se existe pelo menos um registro no banco
-            // Se a quantidade for igual a 1, retorna true, caso contrário, retorna false
-            if ($quantidade == 1) {
-                return true;
-            } else {
-                return false;
+            if (!empty($id_cliente_ignorar)) {
+                $query->bindValue(':id_cliente', (int)$id_cliente_ignorar, PDO::PARAM_INT);
             }
+            $query->execute();
+            $resultado = $query->fetch(PDO::FETCH_OBJ);
+            $quantidade = $resultado ? (int)$resultado->quantidade : 0;
+            return $quantidade > 0;
         } catch (PDOException $e) {
+            error_log("Erro ao verificar cliente: " . $e->getMessage());
             return false;
         }
     }
