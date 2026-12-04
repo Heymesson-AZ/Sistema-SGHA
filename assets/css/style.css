@@ -1,62 +1,149 @@
-html, body {
+/* ============================================================================
+   ESTILO DAS PÁGINAS DE AUTENTICAÇÃO (LOGIN E RECUPERAR SENHA)
+   Responsivo para mobile, tablet e desktop, sem corte vertical.
+   ============================================================================ */
+
+html {
   height: 100%;
   margin: 0;
   padding: 0;
-  background: linear-gradient(135deg, #4fc3f7, #1976d2);
+}
+
+body {
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(145deg, #0f172a 0%, #1e293b 52%, #0c4a6e 100%);
   background-size: cover;
   background-repeat: no-repeat;
   background-attachment: fixed;
-  overflow: hidden;
-  background-color: #f8f9fa;
-  font-family: "Arial", Roboto, sans-serif; /* corrigido */
-  color: #212529;
+  overflow-x: hidden;
+  font-family: "Inter", "Segoe UI", Roboto, Arial, sans-serif; /* corrigido */
+  color: #1e293b;
 }
 
-/* Container principal ocupa toda a altura da tela */
+/* Container principal ocupa ao menos toda a altura da tela com rolagem segura em telas menores */
 .container-principal {
-  height: 100vh;
+  min-height: 100vh;
 }
 
 /* Imagem centralizada */
 .tam_img {
-  width: 110px;
-  height: 110px;
+  width: 108px;
+  height: 108px;
   object-fit: cover;
-  border: 3px solid #fff;
-  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
-}
-
-/* Cartão de login bonito */
-.login-card {
-  background: rgba(255, 255, 255, 0.95);
-  border-radius: 1.5rem;
-  box-shadow: 0 10px 30px rgba(0,0,0,0.2);
-  width: 100%;
+  border: 3px solid rgba(255, 255, 255, 0.95);
+  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.25);
   transition: transform 0.3s ease;
 }
 
-.login-card:hover {
-  transform: translateY(-4px);
+.tam_img:hover {
+  transform: scale(1.04);
 }
 
-/* Botão */
+/* Cartão de login bonito com leve efeito glassmorphism e animação de entrada */
+.login-card {
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(10px);
+  border-radius: 1.35rem;
+  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.26);
+  width: 100%;
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+  animation: sghaFadeUp 0.4s ease-out;
+}
+
+.login-card:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 24px 52px rgba(15, 23, 42, 0.3);
+}
+
+@keyframes sghaFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.login-card .form-label {
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: #334155;
+}
+
+.login-card .form-control {
+  padding: 0.62rem 0.85rem;
+  border-color: #cbd5e1;
+}
+
+.login-card .form-control:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 0.2rem rgba(2, 132, 199, 0.18);
+}
+
+/* Switch "Manter logado" na paleta fria Arctic Slate */
+.login-card .form-check-input {
+  cursor: pointer;
+  border-color: #94a3b8;
+}
+
+.login-card .form-check-input:checked {
+  background-color: #0284c7;
+  border-color: #0284c7;
+}
+
+.login-card .form-check-input:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 0.2rem rgba(2, 132, 199, 0.18);
+}
+
+.login-card .form-check-label {
+  cursor: pointer;
+  user-select: none;
+}
+
+/* Botão principal */
 .btn-primary {
-  background-color: #1976d2;
+  background: linear-gradient(135deg, #0369a1, #0284c7);
   border: none;
-  transition: all 0.3s ease;
+  font-weight: 600;
+  padding: 0.65rem 1rem;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, filter 0.2s ease;
 }
 
 .btn-primary:hover {
-  background-color: #125ea3;
-  transform: scale(1.02);
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px rgba(2, 132, 199, 0.32);
 }
 
 /* Footer fixado no fim da viewport */
 footer {
-  background-color: rgba(255, 255, 255, 0.85);
-  color: #555;
+  width: 100%;
+  flex-shrink: 0;
+  margin-top: auto;
+  background-color: rgba(255, 255, 255, 0.9);
+  color: #475569;
   text-align: center;
-  padding: 1rem 0;
+  padding: 0.85rem 1rem;
   font-size: 0.85rem;
-  border-top: 1px solid #ddd;
+  border-top: 1px solid rgba(255, 255, 255, 0.5);
+  backdrop-filter: blur(6px);
+}
+
+@media (max-width: 575.98px) {
+  .tam_img {
+    width: 88px;
+    height: 88px;
+  }
+
+  .login-card {
+    padding: 1.5rem !important;
+    border-radius: 1rem;
+  }
 }

@@ -1,61 +1,92 @@
 /* assets/css/relatorio.css */
+/* Estilização moderna e responsiva para os cartões de Relatórios e Auditoria */
 
 main.container {
-  max-width: 1100px;
-  max-height: auto;
-  padding-top: 1rem;
-  padding-bottom: 2rem;
+  max-width: 1240px;
+  padding-top: 2rem;
+  padding-bottom: 3rem;
 }
 
-.relatorio-form {
-  background-color: #f8f9fa;
-  padding: 0.75rem;
-  border-radius: 8px;
-  box-shadow: 0 0 6px rgba(0, 0, 0, 0.04);
+.relatorio-form,
+.sgha-report-card {
+  background-color: #ffffff;
+  border: 1px solid #dce5ef;
+  border-top: 3px solid #0284c7;
+  border-radius: 0.9rem;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
   height: 100%;
   font-size: 0.9rem;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  min-height: 260px;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  text-align: left;
 }
 
+.sgha-report-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 12px 26px rgba(15, 23, 42, 0.1);
+  border-top-color: #0891b2;
+}
+
+/* Garante que o corpo do card cresça e empurre o botão para baixo */
+.sgha-report-card .card-body {
+  display: flex;
+  flex-direction: column;
+  padding: 1.3rem;
+}
+
+.sgha-report-card .card-form-content {
+  flex-grow: 1;
+}
+
+.sgha-report-card .card-title,
 .relatorio-form h6 {
+  font-weight: 700;
+  color: #0f172a;
+  font-size: 0.98rem;
+  margin-bottom: 0.35rem;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sgha-report-card .card-text,
+.relatorio-form small {
+  font-size: 0.8rem;
+  color: #64748b;
+  margin-bottom: 0.85rem;
+}
+
+.sgha-report-card .form-label,
+.relatorio-form label {
+  font-size: 0.8rem;
   font-weight: 600;
-  color: #0d6efd;
-  font-size: 1rem;
+  color: #334155;
   margin-bottom: 0.25rem;
 }
 
-.relatorio-form small {
-  font-size: 0.775rem;
-  color: #6c757d;
+.sgha-report-card .form-control,
+.sgha-report-card .form-select {
+  font-size: 0.86rem;
+  padding: 0.42rem 0.65rem;
 }
 
-.relatorio-form label {
-  font-size: 0.8rem;
-  margin-bottom: 2px;
-}
-
-.form-control,
-.form-select {
-  font-size: 0.85rem;
-  padding: 0.3rem 0.5rem;
-}
-
-.btn {
-  font-size: 0.85rem;
-  padding: 0.35rem 0.75rem;
+.sgha-report-card .btn {
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 0.5rem 0.85rem;
+  border-radius: 0.6rem;
 }
 
 h3.display-6,
-h4 {
+h4.sgha-section-title {
   font-size: 1.25rem;
-  color: #212529;
-  margin-bottom: 0.5rem;
+  font-weight: 700;
+  color: #1e293b;
+  margin-bottom: 0.75rem;
 }
 
 .row.g-4 {
-  --bs-gutter-x: 1rem;
-  --bs-gutter-y: 1rem;
+  --bs-gutter-x: 1.35rem;
+  --bs-gutter-y: 1.35rem;
 }

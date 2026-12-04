@@ -1,148 +1,764 @@
-html,
-body {
-  height: 100%;
-  background-color: #f8f9fa;
-  font-family: "Arial", Roboto, sans-serif;
-  color: #212529;
-  display: flex;
-  flex-direction: column;
+/* ============================================================================
+   ESTILO PRINCIPAL DO SISTEMA SGHA
+   Paleta limpa e fria (Arctic Slate & Ice Blue): define tipografia, navbar
+   responsiva, painéis de ação, tabelas interativas, alertas e rodapé.
+   ============================================================================ */
+
+:root {
+  /* Sobrescrita limpa e fria da cor primária do Bootstrap */
+  --bs-primary: #0284c7;
+  --bs-primary-rgb: 2, 132, 199;
+  --bs-link-color: #0369a1;
+  --bs-link-hover-color: #075985;
+
+  /* Tokens globais do Sistema SGHA (tons frios e minimalistas) */
+  --sgha-primary: #0284c7;
+  --sgha-primary-dark: #0369a1;
+  --sgha-primary-darker: #0f172a;
+  --sgha-slate-800: #1e293b;
+  --sgha-slate-700: #334155;
+  --sgha-ice-50: #f8fafc;
+  --sgha-ice-100: #f1f5f9;
+  --sgha-bg-start: #f4f7fa;
+  --sgha-bg-end: #e6eef5;
+  --sgha-surface: #ffffff;
+  --sgha-text: #0f172a;
+  --sgha-muted: #64748b;
+  --sgha-border: #dce5ef;
+  --sgha-radius: 0.9rem;
+  --sgha-shadow-sm: 0 4px 14px rgba(15, 23, 42, 0.05);
+  --sgha-shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+}
+
+/* Botões Bootstrap harmonizados à paleta limpa e fria */
+.btn-primary {
+  --bs-btn-bg: #0284c7;
+  --bs-btn-border-color: #0284c7;
+  --bs-btn-hover-bg: #0369a1;
+  --bs-btn-hover-border-color: #0369a1;
+  --bs-btn-active-bg: #075985;
+  --bs-btn-active-border-color: #075985;
+}
+
+.btn-outline-primary {
+  --bs-btn-color: #0369a1;
+  --bs-btn-border-color: #0284c7;
+  --bs-btn-hover-bg: #0284c7;
+  --bs-btn-hover-border-color: #0284c7;
+  --bs-btn-active-bg: #0369a1;
+  --bs-btn-active-border-color: #0369a1;
+}
+
+.btn-success {
+  --bs-btn-bg: #0f766e;
+  --bs-btn-border-color: #0f766e;
+  --bs-btn-hover-bg: #115e59;
+  --bs-btn-hover-border-color: #115e59;
+  --bs-btn-active-bg: #134e4a;
+  --bs-btn-active-border-color: #134e4a;
+}
+
+.btn-info {
+  --bs-btn-bg: #0891b2;
+  --bs-btn-border-color: #0891b2;
+  --bs-btn-color: #ffffff;
+  --bs-btn-hover-bg: #0e7490;
+  --bs-btn-hover-border-color: #0e7490;
+  --bs-btn-hover-color: #ffffff;
+}
+
+.btn-secondary {
+  --bs-btn-bg: #475569;
+  --bs-btn-border-color: #475569;
+  --bs-btn-hover-bg: #334155;
+  --bs-btn-hover-border-color: #334155;
+}
+
+.btn-dark {
+  --bs-btn-bg: #0f172a;
+  --bs-btn-border-color: #0f172a;
+  --bs-btn-hover-bg: #1e293b;
+  --bs-btn-hover-border-color: #1e293b;
+}
+
+.bg-primary {
+  background-color: rgba(var(--bs-primary-rgb), var(--bs-bg-opacity, 1)) !important;
+}
+
+.text-primary {
+  color: #0284c7 !important;
+}
+
+html {
   height: 100%;
   margin: 0;
   padding: 0;
-  background: linear-gradient(135deg, #e3f2fd, #bbdefb);
 }
 
-header {
-  background-color: #7fb3ed;
+body {
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  font-family: "Inter", "Segoe UI", Roboto, Arial, sans-serif;
+  color: var(--sgha-text);
+  background: linear-gradient(160deg, var(--sgha-bg-start) 0%, var(--sgha-bg-end) 100%);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ============================================================================
+   BARRA DE NAVEGAÇÃO PRINCIPAL (NAVBAR)
+   ============================================================================ */
+header,
+.sgha-navbar {
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 58%, #0c4a6e 100%);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
   width: 100%;
+  z-index: 1030;
 }
 
-nav .btn {
+.sgha-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 0.65rem;
+  background-color: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #e0f2fe;
   font-size: 1rem;
-  font-weight: bold;
-  border: 2px solid transparent;
+}
+
+/* Logo oficial do Sistema SGHA exibida no menu superior */
+.sgha-brand-logo {
+  width: 36px;
+  height: 36px;
+  border-radius: 0.6rem;
+  object-fit: cover;
+  border: 1.5px solid rgba(125, 211, 252, 0.55);
+  box-shadow: 0 2px 8px rgba(2, 132, 199, 0.28);
+  flex-shrink: 0;
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+.navbar-brand:hover .sgha-brand-logo {
+  transform: scale(1.06);
+  border-color: #7dd3fc;
+}
+
+/* Logo institucional em destaque na página Sobre */
+.sgha-about-logo {
+  width: 108px;
+  height: 108px;
+  border-radius: 1.25rem;
+  object-fit: cover;
+  border: 2px solid #bae6fd;
+  background-color: #0f172a;
+}
+
+.sgha-nav-btn {
+  color: rgba(241, 245, 249, 0.92);
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 0.6rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  padding: 0.45rem 0.85rem;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.sgha-nav-btn:hover,
+.sgha-nav-btn:focus {
+  color: #ffffff;
+  background-color: rgba(56, 189, 248, 0.2);
+  border-color: rgba(125, 211, 252, 0.5);
+  transform: translateY(-1px);
+}
+
+.sgha-nav-btn.active {
+  color: #0f172a;
+  background-color: #f0f9ff;
+  border-color: #bae6fd;
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.22);
+}
+
+.sgha-bell-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background-color: rgba(255, 255, 255, 0.12);
+  transition: background-color 0.2s ease, transform 0.2s ease;
+}
+
+.sgha-bell-btn:hover {
+  background-color: rgba(255, 255, 255, 0.24);
+  transform: scale(1.05);
+}
+
+.sgha-user-pill {
+  padding: 0.25rem 0.65rem 0.25rem 0.35rem;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.12);
+  transition: background-color 0.2s ease;
+}
+
+.sgha-user-pill:hover {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+/* Dropdown de notificações adaptativo e compacto em qualquer volume de registros */
+.sgha-notif-dropdown {
+  width: min(390px, calc(100vw - 1.5rem));
+  padding: 0 !important;
+  overflow: hidden;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.9rem;
+  background-color: #ffffff;
+}
+
+.sgha-notif-header {
+  padding: 0.75rem 0.9rem;
+  background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.sgha-notif-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.sgha-notif-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+}
+
+.sgha-notif-chip--warn {
+  background-color: #fef3c7;
+  color: #92400e;
+}
+
+.sgha-notif-chip--info {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+.sgha-notif-chip--danger {
+  background-color: #fee2e2;
+  color: #991b1b;
+}
+
+.sgha-notif-tabs {
+  display: flex;
+  gap: 0.3rem;
+}
+
+.sgha-notif-tab {
+  flex: 1 1 0;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  color: #475569;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.3rem 0.4rem;
+  border-radius: 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sgha-notif-tab span {
+  font-size: 0.7rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background-color: #f1f5f9;
+  color: #334155;
+}
+
+.sgha-notif-tab.active {
+  background-color: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+.sgha-notif-tab.active span {
+  background-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.sgha-notif-scroll {
+  max-height: min(330px, 50vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0.35rem 0.45rem;
+}
+
+.sgha-notif-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.73rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #475569;
+  padding: 0.4rem 0.45rem 0.25rem;
+}
+
+.sgha-notif-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  padding: 0.48rem 0.55rem;
+  margin-bottom: 0.25rem;
+  border-radius: 0.55rem;
+  border: 1px solid #eef2f6;
+  background-color: #f8fafc;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.sgha-notif-item:hover {
+  background-color: #f0f9ff;
+  border-color: #bae6fd;
+}
+
+.sgha-notif-item-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sgha-notif-item-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #0f172a;
+  line-height: 1.25;
+}
+
+.sgha-notif-item-sub {
+  font-size: 0.74rem;
+  color: #64748b;
+  line-height: 1.2;
+}
+
+.sgha-notif-pill {
+  flex-shrink: 0;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.sgha-notif-pill--warn {
+  background-color: #fef3c7;
+  color: #92400e;
+}
+
+.sgha-notif-pill--info {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+.sgha-notif-pill--danger {
+  background-color: #fee2e2;
+  color: #991b1b;
+}
+
+.sgha-notif-more-btn {
+  display: block;
+  width: 100%;
+  border: 1px dashed #cbd5e1;
+  background-color: #ffffff;
+  color: #0369a1;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.38rem 0.6rem;
+  margin: 0.25rem 0 0.4rem;
+  border-radius: 0.5rem;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.sgha-notif-more-btn:hover {
+  background-color: #f0f9ff;
+  border-color: #0284c7;
+}
+
+.sgha-notif-footer {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  background-color: #f8fafc;
+  border-top: 1px solid #e2e8f0;
+}
+
+/* Barra de paginação "Carregar mais" das consultas gerais */
+.sgha-load-more-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 1rem 0.75rem 0.5rem;
+}
+
+.sgha-load-more-info {
+  font-size: 0.84rem;
+  color: #475569;
+  font-weight: 500;
 }
 
 nav .btn-danger {
-  background-color: #f30202;
+  background-color: #dc2626;
   color: #fff;
   border: 2px solid transparent;
 }
 
-.search-bar input {
-  max-width: 100%;
-  border: 2px solid #7fb3ed;
-}
-
+/* ============================================================================
+   CONTEÚDO PRINCIPAL E CABEÇALHO DE PÁGINA
+   ============================================================================ */
 main {
-  flex: 1;
+  flex: 1 0 auto;
+  width: 100%;
   text-align: center;
-  padding: 10px;
+  padding: 2rem 1rem 3rem;
 }
 
 main h1 {
-  color: #333;
-  font-weight: bold;
+  color: var(--sgha-text);
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
-main a.btn-success {
-  font-size: 1.2rem;
-  padding: 0.8rem 2rem;
+/* Cabeçalho visual das páginas internas */
+.sgha-page-hero {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.95), rgba(248, 250, 252, 0.9));
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: var(--sgha-radius);
+  padding: 1.75rem 2rem;
+  margin-bottom: 1.75rem;
+  box-shadow: var(--sgha-shadow-sm);
+  backdrop-filter: blur(8px);
 }
 
-footer {
-  width: 100%;
-  background-color: #94beef;
-  color: #666;
-  text-align: center;
-  padding: 2rem;
-  border-top: 1px solid #ddd;
-  margin-top: auto;
+.sgha-page-hero h1 {
+  font-size: clamp(1.45rem, 2.5vw, 2rem);
+  margin-bottom: 0.45rem;
+  color: var(--sgha-primary-darker);
 }
 
-/* Estilização geral do modal */
-#modal_pedido .modal-body {
-  background-color: #f9f9f9;
-  padding: 1.5rem;
-  border-radius: 0.3rem;
+.sgha-page-hero .lead {
+  font-size: 0.98rem;
+  color: var(--sgha-muted);
+  margin-bottom: 0;
 }
 
-/* Espaçamento visual entre seções */
-#modal_pedido .form-label {
+/* Cartão de ações rápidas das páginas */
+.sgha-action-panel {
+  background-color: var(--sgha-surface);
+  border: 1px solid var(--sgha-border);
+  border-radius: var(--sgha-radius);
+  box-shadow: var(--sgha-shadow-sm);
+  overflow: hidden;
+  margin-bottom: 2rem;
+}
+
+.sgha-action-panel .card-header {
+  background: linear-gradient(135deg, #0f172a, #1e293b);
+  color: #ffffff;
   font-weight: 600;
+  padding: 0.85rem 1.35rem;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.25);
 }
 
-#modal_pedido .section-title {
-  margin-top: 2rem;
-  font-size: 1.1rem;
-  font-weight: 600;
-  color: #495057;
-  border-bottom: 1px solid #dee2e6;
-  padding-bottom: 0.3rem;
+.sgha-action-panel .card-body {
+  padding: 1.35rem 1.5rem;
+}
+
+/* Espaçamento consistente para seções de tabelas e resultados */
+.sgha-results-section {
+  margin-top: 1.75rem;
   margin-bottom: 1rem;
 }
 
-/* Estilização da tabela de produtos */
-#modal_pedido .table-wrapper {
-  max-height: 250px;
-  overflow-y: auto;
-  border: 1px solid #dee2e6;
-  border-radius: 0.25rem;
-  background-color: #fff;
-}
-
-#modal_pedido table thead th {
-  position: sticky;
-  top: 0;
-  background-color: #f1f1f1;
-  z-index: 1;
-  text-align: center;
-}
-
-#modal_pedido table td,
-#modal_pedido table th {
-  vertical-align: middle;
-  text-align: center;
+.sgha-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.72rem 1.2rem;
+  font-weight: 600;
   font-size: 0.95rem;
-  padding: 0.5rem;
+  border-radius: 0.65rem;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
-#modal_pedido table tbody tr:hover {
-  background-color: #f8f9fa;
+.sgha-action-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 18px rgba(15, 23, 42, 0.14);
 }
 
-@media (max-width: 768px) {
-  #modal_pedido .modal-dialog {
-    max-width: 95%;
-  }
+.sgha-action-btn:active {
+  transform: translateY(0);
 }
 
-/* Footer fixado no fim da viewport */
-footer {
-  background-color: rgba(255, 255, 255, 0.85);
-  color: #555;
-  text-align: center;
-  padding: 1rem 0;
+/* Barra de filtro rápido (usada em Relatórios e Auditoria) */
+.sgha-filter-bar {
+  max-width: 520px;
+  margin: 0 auto 1.5rem;
+}
+
+.sgha-filter-bar .form-control {
+  border-radius: 999px;
+  padding: 0.65rem 1.15rem;
+  background-color: rgba(255, 255, 255, 0.95);
+  border: 1px solid #cbd5e1;
+  box-shadow: var(--sgha-shadow-sm);
+}
+
+.search-bar input {
+  max-width: 100%;
+  border: 2px solid #7dd3fc;
+}
+
+main a.btn-success {
+  font-size: 1.1rem;
+  padding: 0.75rem 1.8rem;
+}
+
+/* ============================================================================
+   TABELAS MODERNAS E RESPONSIVAS
+   ============================================================================ */
+.table-responsive {
+  background-color: var(--sgha-surface);
+  border-radius: 0.85rem;
+  box-shadow: var(--sgha-shadow-sm);
+  border: 1px solid var(--sgha-border);
+  overflow-x: auto;
+}
+
+.table-responsive > .table {
+  margin-bottom: 0;
+}
+
+.table thead th {
+  font-weight: 600;
   font-size: 0.85rem;
-  border-top: 1px solid #ddd;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  padding: 0.85rem 0.75rem;
 }
 
+.table tbody td {
+  font-size: 0.9rem;
+  padding: 0.7rem 0.75rem;
+  vertical-align: middle;
+}
+
+/* Cores de linha para auditoria */
 .tr-cadastro {
   background-color: rgba(25, 135, 84, 0.07); /* Verde para Cadastro */
 }
+
 .tr-alteracao {
   background-color: rgba(255, 193, 7, 0.07); /* Amarelo para Alteração */
 }
+
 .tr-exclusao {
   background-color: rgba(220, 53, 69, 0.07); /* Vermelho para Exclusão */
 }
 
 /* Melhora o efeito hover para se destacar mais */
 .table-hover > tbody > tr:hover > * {
-  --bs-table-accent-bg: rgba(0, 0, 0, 0.08);
+  --bs-table-accent-bg: rgba(2, 132, 199, 0.06);
 }
 
 /* Garante que o texto dentro dos badges seja sempre legível */
 .badge.bg-warning {
-  color: #000 !important;
+  color: #111827 !important;
+}
+
+/* ============================================================================
+   ESTILIZAÇÃO ESPECÍFICA DA MODAL DE PEDIDO (MANTIDA E HARMONIZADA)
+   Os estilos detalhados da tabela de produtos sem rolagem ficam em modal.css
+   ============================================================================ */
+#modal_pedido .section-title {
+  margin-top: 1.5rem;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: #334155;
+  border-bottom: 1px solid #dee2e6;
+  padding-bottom: 0.3rem;
+  margin-bottom: 1rem;
+}
+
+#modal_pedido .table-wrapper {
+  border: 1px solid #dee2e6;
+  border-radius: 0.5rem;
+  background-color: #fff;
+}
+
+/* ============================================================================
+   CONTÊINER DE TOASTS / ALERTAS FLUTUANTES
+   ============================================================================ */
+.sgha-toast-container {
+  position: fixed;
+  top: 76px;
+  right: 18px;
+  z-index: 1090;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: min(380px, calc(100vw - 2rem));
+  pointer-events: none;
+}
+
+.sgha-toast-container .alert {
+  pointer-events: auto;
+  border-radius: 0.75rem;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  margin-bottom: 0;
+}
+
+/* ============================================================================
+   PÁGINA SOBRE O SISTEMA (APRESENTAÇÃO DO PROJETO)
+   ============================================================================ */
+.sgha-about-card {
+  background-color: var(--sgha-surface);
+  border: 1px solid var(--sgha-border);
+  border-radius: var(--sgha-radius);
+  box-shadow: var(--sgha-shadow-sm);
+  padding: 1.5rem;
+  text-align: left;
+  height: 100%;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sgha-about-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--sgha-shadow-md);
+}
+
+.sgha-about-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.25rem;
+  background-color: #e0f2fe;
+  color: var(--sgha-primary-dark);
+  margin-bottom: 0.9rem;
+}
+
+.sgha-tech-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: 999px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  background-color: #f8fafc;
+  border: 1px solid var(--sgha-border);
+  color: var(--sgha-text);
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.sgha-tech-pill:hover {
+  transform: translateY(-1px);
+  border-color: var(--sgha-primary);
+}
+
+/* ============================================================================
+   RODAPÉ FIXADO NO FIM DA VIEWPORT
+   ============================================================================ */
+footer {
+  width: 100%;
+  flex-shrink: 0;
+  background-color: rgba(255, 255, 255, 0.94);
+  color: var(--sgha-muted);
+  text-align: center;
+  padding: 1.15rem 1rem;
+  font-size: 0.86rem;
+  border-top: 1px solid var(--sgha-border);
+  margin-top: auto;
+  backdrop-filter: blur(6px);
+}
+
+footer p {
+  margin-bottom: 0.25rem;
+}
+
+footer p:last-child {
+  margin-bottom: 0;
+}
+
+.sgha-footer-link {
+  color: var(--sgha-primary-dark);
+  text-decoration: none;
+  font-weight: 600;
+  transition: color 0.18s ease;
+}
+
+.sgha-footer-link:hover {
+  color: var(--sgha-primary-darker);
+  text-decoration: underline;
+}
+
+/* ============================================================================
+   RESPONSIVIDADE MOBILE E TABLET
+   ============================================================================ */
+@media (max-width: 991.98px) {
+  .sgha-navbar .navbar-nav {
+    align-items: stretch !important;
+  }
+
+  .sgha-nav-btn {
+    width: 100%;
+    text-align: left;
+  }
+}
+
+@media (max-width: 767.98px) {
+  main {
+    padding: 1.25rem 0.75rem 2rem;
+  }
+
+  .sgha-page-hero {
+    padding: 1.25rem 1.1rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .sgha-action-panel {
+    margin-bottom: 1.35rem;
+  }
+
+  .sgha-action-panel .card-body {
+    padding: 1rem;
+  }
+
+  .sgha-action-btn {
+    width: 100%;
+    font-size: 0.9rem;
+    padding: 0.65rem 0.9rem;
+  }
 }

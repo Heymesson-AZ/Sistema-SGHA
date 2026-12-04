@@ -1,68 +1,161 @@
-/* Dashboard - estilo moderno e minimalista */
-body {
-  background-color: #4fc3f7;
-  font-family: "Arial", Roboto, sans-serif; /* corrigido */
-  color: #212529;
-}
-
-h1 {
-  font-size: 2.2rem;
-  font-weight: 600;
-}
-
-.custom-card {
-  border: none;
-  border-radius: 12px;
+/* Dashboard - estilo moderno, responsivo e minimalista */
+.custom-card,
+section .card {
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 0.95rem;
   overflow: hidden;
-  transition: transform 0.25s ease-in-out, box-shadow 0.25s ease-in-out;
-  margin-top: 12px;
-  background: #fff;
+  transition: transform 0.22s ease, box-shadow 0.22s ease;
+  background: #ffffff;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
 }
 
-.custom-card:hover {
-  transform: translateY(-4px);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.12);
+.custom-card:hover,
+section .card:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.11);
 }
 
 .card-header {
   font-weight: 600;
-  font-size: 1rem;
-  padding: 0.75rem 1rem;
+  font-size: 0.98rem;
+  padding: 0.8rem 1.15rem;
+  border-bottom: none;
 }
 
 .card-header h6 {
-  font-size: 1.05rem;
+  font-size: 1rem;
   margin: 0;
   font-weight: 600;
 }
 
 .bg-gradient-primary {
-  background: linear-gradient(45deg, #0d6efd, #0b5ed7);
+  background: linear-gradient(135deg, #0369a1, #0284c7);
 }
 
 .bg-gradient-success {
-  background: linear-gradient(45deg, #198754, #157347);
+  background: linear-gradient(135deg, #0f766e, #0d9488);
 }
 
 .bg-gradient-warning {
-  background: linear-gradient(45deg, #ffc107, #ffb000);
+  background: linear-gradient(135deg, #334155, #475569);
+  color: #ffffff !important;
 }
 
 .bg-gradient-info {
-  background: linear-gradient(45deg, #0dcaf0, #0aa2c0);
+  background: linear-gradient(135deg, #0e7490, #0891b2);
 }
 
 .bg-gradient-secondary {
-  background: linear-gradient(45deg, #6c757d, #565e64);
+  background: linear-gradient(135deg, #475569, #64748b);
 }
 
 .bg-gradient-dark {
-  background: linear-gradient(45deg, #212529, #0d0f12);
+  background: linear-gradient(135deg, #0f172a, #1e293b);
 }
 
-/* Ajuste para os gráficos ocuparem todo o espaço do card */
+/* Barra de filtro de ano no topo do Dashboard */
+.sgha-dashboard-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  background-color: #ffffff;
+  border: 1px solid #dce5ef;
+  border-radius: 0.9rem;
+  padding: 0.8rem 1.15rem;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+}
+
+.sgha-year-select {
+  width: auto;
+  min-width: 155px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+/* Cartões de KPI executivos no topo do Dashboard */
+.sgha-kpi-card {
+  background-color: #ffffff;
+  border: 1px solid #dce5ef;
+  border-radius: 0.9rem;
+  padding: 1.1rem 1.2rem;
+  display: flex;
+  align-items: center;
+  gap: 0.95rem;
+  text-align: left;
+  height: 100%;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sgha-kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.09);
+}
+
+.sgha-kpi-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.35rem;
+  flex-shrink: 0;
+}
+
+.sgha-kpi-icon--primary {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+.sgha-kpi-icon--teal {
+  background-color: #ccfbf1;
+  color: #0f766e;
+}
+
+.sgha-kpi-icon--slate {
+  background-color: #e2e8f0;
+  color: #1e293b;
+}
+
+.sgha-kpi-icon--warn {
+  background-color: #fef3c7;
+  color: #b45309;
+}
+
+.sgha-kpi-label {
+  display: block;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+}
+
+.sgha-kpi-value {
+  font-size: 1.28rem;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.2;
+}
+
+.sgha-kpi-sub {
+  font-size: 0.76rem;
+  color: #64748b;
+  margin-top: 0.12rem;
+}
+
+/* Ajuste para os gráficos ocuparem todo o espaço do card com responsividade */
 .card-body > div[id^="grafico"] {
   width: 100% !important;
-  height: 100% !important;
   min-height: 320px;
+}
+
+@media (max-width: 767.98px) {
+  .card-body > div[id^="grafico"] {
+    min-height: 260px;
+    height: 300px !important;
+  }
 }
