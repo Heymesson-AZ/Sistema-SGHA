@@ -1,4 +1,5 @@
 <?php
+define('IS_API_CALL', true);
 // 1. INICIAR A SESSÃO (CRÍTICO PARA A AUDITORIA)
 session_start();
 
@@ -10,13 +11,16 @@ ini_set('display_errors', 0);
 ini_set('log_errors', 1);
 error_reporting(E_ALL);
 
+// Define a raiz do projeto (um nível ACIMA do diretório atual 'api_app')
+$raizDoProjeto = dirname(__DIR__);
+
 // 2. INCLUIR AUTOLOADS
 // Autoload do Composer (para JWT e Dotenv)
-require_once 'vendor/autoload.php';
+require_once $raizDoProjeto . '/vendor/autoload.php';
 
 // 3. CARREGAR VARIÁVEIS DE AMBIENTE (.env)
 try {
-    $dotenv = Dotenv\Dotenv::createImmutable(__DIR__);
+    $dotenv = Dotenv\Dotenv::createUnsafeImmutable($raizDoProjeto);
     $dotenv->load();
 } catch (\Dotenv\Exception\InvalidPathException $e) {
     http_response_code(500);
@@ -33,44 +37,10 @@ if (is_null($chaveSecreta)) {
 }
 
 // 5. Seu autoload customizado (para a classe Pedido)
-include_once 'autoload.php';
+include_once $raizDoProjeto . '/autoload.php';
 
-// 6. IMPORTAR CLASSES JWT
-use \Firebase\JWT\JWT;
-use \Firebase\JWT\Key;
-use \Firebase\JWT\ExpiredException;
-
-
-/**
- * Função para verificar o Token JWT.
- * @param array $headers Cabeçalhos da requisição
- * @param string $chave A chave secreta lida do .env
- * @return array|false Retorna o payload 'data' do usuário se válido, ou 'false'.
- */
-function verificarTokenJWT($headers, $chave)
-{
-    if (!isset($headers['Authorization'])) {
-        return false;
-    }
-    $token = null;
-    if (preg_match('/Bearer\s(\S+)/', $headers['Authorization'], $matches)) {
-        $token = $matches[1];
-    }
-    if (!$token) {
-        return false;
-    }
-    try {
-        $decoded = JWT::decode($token, new Key($chave, 'HS256'));
-        return (array) $decoded->data;
-    } catch (ExpiredException $e) {
-        http_response_code(401);
-        echo json_encode(['sucesso' => false, 'erro' => 'Token expirado. Por favor, faça login novamente.']);
-        exit;
-    } catch (Exception $e) {
-        error_log("Erro de validação JWT: " . $e->getMessage());
-        return false;
-    }
-}
+// 6. IMPORTAR HELPER CENTRALIZADO DE VERIFICAÇÃO JWT
+require_once __DIR__ . '/jwtHelper.php';
 
 // 7. VALIDAÇÃO DO TOKEN
 $headers = getallheaders();

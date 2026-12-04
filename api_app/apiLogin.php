@@ -18,8 +18,8 @@ require_once $raizDoProjeto . '/vendor/autoload.php';
 
 // 2. Carrega as variáveis de ambiente do .env (da pasta raiz)
 try {
-    // Aponta o Dotenv para a pasta raiz onde o .env está
-    $dotenv = Dotenv\Dotenv::createImmutable($raizDoProjeto);
+    // Aponta o Dotenv para a pasta raiz onde o .env está (createUnsafeImmutable popula getenv() também)
+    $dotenv = Dotenv\Dotenv::createUnsafeImmutable($raizDoProjeto);
     $dotenv->load();
 } catch (\Dotenv\Exception\InvalidPathException $e) {
     http_response_code(500);
@@ -63,8 +63,9 @@ if (!isset($input['cpf']) || !isset($input['senha'])) {
 try {
     // Tente validar o login
     // A classe Usuario (ou Conexao) não vai mais redirecionar
+    $cpfLimpo = preg_replace('/[^0-9]/', '', (string)$input['cpf']);
     $objUsuario = new Usuario();
-    $resultadoLogin = $objUsuario->validarLogin($input['cpf'], $input['senha']);
+    $resultadoLogin = $objUsuario->validarLogin($cpfLimpo, $input['senha']);
 
     // Verifique o resultado
     if ($resultadoLogin['validado'] === true) {
