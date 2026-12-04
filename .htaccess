@@ -42,9 +42,9 @@ DirectoryIndex login.php
 
 Options -Indexes
 
-<Files ".htaccess">
+<FilesMatch "^(\.htaccess|\.env|composer\.(json|lock))$">
   Require all denied
-</Files>
+</FilesMatch>
 
 # ------------------------------------------------------------------------------
 # REGRAS DE ROTEAMENTO (AJUSTE PRINCIPAL)
@@ -56,10 +56,10 @@ RewriteEngine On
 # --- INÍCIO DA CORREÇÃO ---
 
 # 1. (A SOLUÇÃO)
-# Se a requisição FOR para a pasta /api/, pare de reescrever e sirva o arquivo.
+# Se a requisição FOR para a pasta /api_app/, pare de reescrever e sirva o arquivo.
 # O [L] significa "Última Regra" - pare de processar.
 # O [-] (hífen) significa "não reescreva a URL".
-RewriteRule ^api/ - [L]
+RewriteRule ^api_app/ - [L]
 
 # 2. (REGRA DE ROTEAMENTO)
 # Para todo o resto, envie para o index.php

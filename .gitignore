@@ -1,2 +1,13 @@
+# Variáveis de ambiente e credenciais
 /.env
+.env.*
+!.env.example
+/.vscode/ftp-sync.json
+
+# Dependências
 /vendor/
+
+# Arquivos de sistema / logs
+.DS_Store
+Thumbs.db
+*.log
