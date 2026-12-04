@@ -7,12 +7,732 @@ use Dompdf\Dompdf;
 // classe de controle
 class Controller
 {
+    // Cache em memória por requisição para evitar consultas repetidas ao montar múltiplos selects na mesma View
+    private $cacheUsuarios = null;
+    private $cacheFormasPagamento = null;
+
+    // Limite padrão por lote nas consultas gerais com botão "Carregar mais"
+    private const LIMITE_PAGINA_CONSULTA = 20;
+    private $paginacaoConsulta = [];
+
+    // Configurações do cookie seguro de sessão persistente ("Manter logado")
+    private const COOKIE_MANTER_LOGADO = 'sgha_manter_logado';
+    private const DIAS_MANTER_LOGADO = 30;
+
+    /**
+     * Valida a política de senha do Sistema SGHA:
+     * - Entre 8 e 12 caracteres (sem espaços)
+     * - Pelo menos 1 letra maiúscula
+     * - Pelo menos 1 número
+     * - Pelo menos 1 símbolo
+     *
+     * @param string $senha
+     * @return bool
+     */
+    public static function validarPoliticaSenha($senha): bool
+    {
+        if (!is_string($senha)) {
+            return false;
+        }
+        $tamanho = mb_strlen($senha, 'UTF-8');
+        if ($tamanho < 8 || $tamanho > 12) {
+            return false;
+        }
+        if (preg_match('/\s/u', $senha)) {
+            return false;
+        }
+        return (bool)(
+            preg_match('/[A-Z]/', $senha) &&
+            preg_match('/[0-9]/', $senha) &&
+            preg_match('/[^A-Za-z0-9\s]/u', $senha)
+        );
+    }
+
+    /**
+     * Mensagem padronizada de orientação da política de senha.
+     */
+    public static function mensagemPoliticaSenha(): string
+    {
+        return "A senha deve ter entre 8 e 12 caracteres (sem espaços), contendo pelo menos uma letra maiúscula, um número e um símbolo.";
+    }
+
+    /**
+     * Define o cookie HttpOnly da opção "Manter logado".
+     */
+    private function definirCookieManterLogado(string $valor, int $expiraTs): void
+    {
+        if (headers_sent()) {
+            return;
+        }
+        $ehHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['SERVER_PORT'] ?? null) == 443);
+
+        setcookie(self::COOKIE_MANTER_LOGADO, $valor, [
+            'expires'  => $expiraTs,
+            'path'     => '/',
+            'secure'   => $ehHttps,
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+        $_COOKIE[self::COOKIE_MANTER_LOGADO] = $valor;
+    }
+
+    /**
+     * Revoga o token no banco (se existir) e remove o cookie "Manter logado" do navegador.
+     */
+    public function limparCookieManterLogado(): void
+    {
+        if (!empty($_COOKIE[self::COOKIE_MANTER_LOGADO])) {
+            $objUsuario = new Usuario();
+            $objUsuario->revogarTokenManterLogado($_COOKIE[self::COOKIE_MANTER_LOGADO]);
+        }
+        if (!headers_sent()) {
+            $ehHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+                || (($_SERVER['SERVER_PORT'] ?? null) == 443);
+
+            setcookie(self::COOKIE_MANTER_LOGADO, '', [
+                'expires'  => time() - 3600,
+                'path'     => '/',
+                'secure'   => $ehHttps,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        }
+        unset($_COOKIE[self::COOKIE_MANTER_LOGADO]);
+    }
+
+    /**
+     * Tenta restaurar automaticamente a sessão a partir do cookie "Manter logado".
+     * Realiza rotação do token a cada uso para proteger contra reutilização indevida.
+     */
+    public function tentarLoginPorCookie(): bool
+    {
+        if (empty($_COOKIE[self::COOKIE_MANTER_LOGADO])) {
+            return false;
+        }
+
+        $objUsuario = new Usuario();
+        $resultado = $objUsuario->validarERotacionarTokenManterLogado(
+            $_COOKIE[self::COOKIE_MANTER_LOGADO],
+            self::DIAS_MANTER_LOGADO
+        );
+
+        if (!$resultado || empty($resultado['validado'])) {
+            $this->limparCookieManterLogado();
+            return false;
+        }
+
+        if (session_status() === PHP_SESSION_NONE) {
+            session_start();
+        }
+        if (!headers_sent()) {
+            session_regenerate_id(true);
+        }
+
+        $_SESSION['usuario']    = $resultado['nome'];
+        $_SESSION['perfil']     = $resultado['perfil'];
+        $_SESSION['id_usuario'] = $resultado['id_usuario'];
+
+        if (!empty($resultado['cookie']) && !empty($resultado['expira_ts'])) {
+            $this->definirCookieManterLogado($resultado['cookie'], (int)$resultado['expira_ts']);
+        }
+
+        return true;
+    }
+
+    /**
+     * Mapeia o tipo de consulta para a chave de página usada na persistência de sessão.
+     */
+    private function obterPaginaConsulta(string $tipo, string $origem = ''): string
+    {
+        switch ($tipo) {
+            case 'usuario':
+            case 'perfil':
+                return 'usuario';
+            case 'fornecedor':
+            case 'produto':
+            case 'cor':
+            case 'tipo_produto':
+                return 'produto';
+            case 'cliente':
+                return 'cliente';
+            case 'forma_pagamento':
+                return 'pedido';
+            case 'pedido':
+                return $origem === 'principal' ? 'principal' : 'pedido';
+            default:
+                return 'principal';
+        }
+    }
+
+    /**
+     * Remove a consulta ativa salva em sessão para uma página específica.
+     */
+    public function limparConsultaAtiva(string $pagina): void
+    {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            @session_start();
+        }
+        if (isset($_SESSION['sgha_ultima_consulta'][$pagina])) {
+            unset($_SESSION['sgha_ultima_consulta'][$pagina]);
+        }
+    }
+
+    /**
+     * Atualiza na sessão a quantidade de registros já exibidos após clicar em "Carregar mais",
+     * preservando a paginação expandida caso o usuário execute ações na tabela.
+     */
+    public function atualizarLimiteConsultaAtiva(string $tipo, int $novoLimite, string $origem = ''): void
+    {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            @session_start();
+        }
+        $pagina = $this->obterPaginaConsulta($tipo, $origem);
+        if (
+            isset($_SESSION['sgha_ultima_consulta'][$pagina]) &&
+            ($_SESSION['sgha_ultima_consulta'][$pagina]['tipo'] ?? '') === $tipo
+        ) {
+            $_SESSION['sgha_ultima_consulta'][$pagina]['limite'] = max(
+                self::LIMITE_PAGINA_CONSULTA,
+                min(200, $novoLimite)
+            );
+        }
+    }
+
+    /**
+     * Registra metadados de paginação para exibir a barra "Carregar mais" abaixo da tabela
+     * e persiste automaticamente os filtros da consulta ativa na sessão para sobreviver a ações.
+     */
+    private function registrarPaginacao(string $tipo, array $filtros, int $carregados, int $total, string $origem = '', bool $salvarSessao = true): void
+    {
+        $this->paginacaoConsulta[$tipo] = [
+            'tipo'       => $tipo,
+            'filtros'    => $filtros,
+            'carregados' => $carregados,
+            'total'      => $total,
+            'limite'     => self::LIMITE_PAGINA_CONSULTA,
+            'origem'     => $origem,
+        ];
+
+        if ($salvarSessao) {
+            if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+                @session_start();
+            }
+            $pagina = $this->obterPaginaConsulta($tipo, $origem);
+            $_SESSION['sgha_ultima_consulta'][$pagina] = [
+                'tipo'    => $tipo,
+                'filtros' => $filtros,
+                'limite'  => max(self::LIMITE_PAGINA_CONSULTA, min(200, $carregados)),
+                'origem'  => $origem,
+            ];
+        }
+    }
+
+    /**
+     * Restaura automaticamente a última consulta ativa da página com dados atualizados do banco,
+     * permitindo realizar múltiplas ações (alterar, aprovar, excluir, trocar senha etc.) sem perder a tabela.
+     *
+     * @param string $pagina Chave da página ('cliente', 'pedido', 'principal', 'produto', 'usuario').
+     * @return array<string, mixed> Mapa com a variável esperada pela View (ex.: ['pedidos' => [...]]).
+     */
+    public function restaurarConsultaAtiva(string $pagina): array
+    {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            @session_start();
+        }
+        if (empty($_SESSION['sgha_ultima_consulta'][$pagina]) || !is_array($_SESSION['sgha_ultima_consulta'][$pagina])) {
+            return [];
+        }
+
+        $salva   = $_SESSION['sgha_ultima_consulta'][$pagina];
+        $tipo    = (string)($salva['tipo'] ?? '');
+        $filtros = is_array($salva['filtros'] ?? null) ? $salva['filtros'] : [];
+        $limite  = max(self::LIMITE_PAGINA_CONSULTA, min(200, (int)($salva['limite'] ?? self::LIMITE_PAGINA_CONSULTA)));
+        $origem  = (string)($salva['origem'] ?? ($pagina === 'principal' ? 'principal' : ''));
+
+        $itens = [];
+        $total = 0;
+        $chaveView = '';
+
+        switch ($tipo) {
+            case 'cliente':
+                $obj = new Cliente();
+                $nf = $filtros['nome_fantasia'] ?? '';
+                $rs = $filtros['razao_social'] ?? '';
+                $cn = $filtros['cnpj_cliente'] ?? '';
+                $total = $obj->contarClientes($nf, $rs, $cn);
+                $itens = $obj->consultarCliente($nf, $rs, $cn, $limite, 0) ?: [];
+                $chaveView = 'cliente';
+                break;
+
+            case 'produto':
+                $obj = new Produto();
+                $np = $filtros['nome_produto'] ?? '';
+                $tp = $filtros['id_tipo_produto'] ?? '';
+                $cr = $filtros['id_cor'] ?? '';
+                $fn = $filtros['id_fornecedor'] ?? '';
+                $total = $obj->contarProdutos($np, $tp, $cr, $fn);
+                $itens = $obj->consultarProduto($np, $tp, $cr, $fn, $limite, 0) ?: [];
+                $chaveView = 'produto';
+                break;
+
+            case 'fornecedor':
+                $obj = new Fornecedor();
+                $rs = $filtros['razao_social'] ?? null;
+                $total = $obj->contarFornecedores($rs);
+                $itens = $obj->consultarFornecedor($rs, null, $limite, 0) ?: [];
+                $chaveView = 'fornecedor';
+                break;
+
+            case 'cor':
+                $obj = new Cor();
+                $nc = $filtros['nome_cor'] ?? null;
+                $total = $obj->contarCores($nc);
+                $itens = $obj->consultarCor($nc, $limite, 0) ?: [];
+                $chaveView = 'cores';
+                break;
+
+            case 'tipo_produto':
+                $obj = new TipoProduto();
+                $nt = $filtros['nome_tipo'] ?? null;
+                $total = $obj->contarTipos($nt);
+                $itens = $obj->consultarTipo($nt, $limite, 0) ?: [];
+                $chaveView = 'tiposProduto';
+                break;
+
+            case 'usuario':
+                $obj = new Usuario();
+                $nu = $filtros['nome_usuario'] ?? '';
+                $ip = $filtros['id_perfil'] ?? '';
+                $total = $obj->contarUsuarios($nu, $ip);
+                $itens = $obj->ConsultarUsuario($nu, $ip, $limite, 0) ?: [];
+                $chaveView = 'resultado';
+                break;
+
+            case 'perfil':
+                $obj = new Perfil();
+                $pu = $filtros['perfil_usuario'] ?? null;
+                $total = $obj->contarPerfis($pu);
+                $itens = $obj->consultarPerfil($pu, $limite, 0) ?: [];
+                $chaveView = 'perfil';
+                break;
+
+            case 'forma_pagamento':
+                $obj = new FormaPagamento();
+                $desc = $filtros['descricao'] ?? null;
+                $total = $obj->contarFormasPagamento($desc);
+                $itens = $obj->consultarFormaPagamento($desc, $limite, 0) ?: [];
+                $chaveView = 'formas_pagamento';
+                break;
+
+            case 'pedido':
+                $obj = new Pedido();
+                $np = $filtros['numero_pedido'] ?? '';
+                $ic = $filtros['id_cliente'] ?? '';
+                $cn = $filtros['cliente_nome'] ?? '';
+                $st = $filtros['status_pedido'] ?? '';
+                $dp = $filtros['data_pedido'] ?? '';
+                $fp = $filtros['id_forma_pagamento'] ?? '';
+                $total = $obj->contarPedidos($np, $ic, $st, $dp, $fp, $cn);
+                $itens = $obj->consultarPedido($np, $ic, $st, $dp, $fp, $cn, $limite, 0) ?: [];
+                $chaveView = 'pedidos';
+                break;
+
+            default:
+                $this->limparConsultaAtiva($pagina);
+                return [];
+        }
+
+        if (empty($itens)) {
+            // Caso o último registro visível tenha sido excluído ou não corresponda mais ao filtro
+            $this->limparConsultaAtiva($pagina);
+            return [];
+        }
+
+        $this->registrarPaginacao($tipo, $filtros, count($itens), $total, $origem, false);
+        return [$chaveView => $itens];
+    }
+
+    /**
+     * Renderiza o indicador "Exibindo X de Y registros", o botão "Carregar mais"
+     * e a ação rápida "Fechar consulta" para ocultar a tabela quando o usuário desejar.
+     */
+    private function renderizarBarraCarregarMais(string $tipo, string $tbodyId): void
+    {
+        if (empty($this->paginacaoConsulta[$tipo])) {
+            return;
+        }
+        $meta       = $this->paginacaoConsulta[$tipo];
+        $carregados = (int)$meta['carregados'];
+        $total      = (int)$meta['total'];
+        $limite     = (int)$meta['limite'];
+        $restantes  = max(0, $total - $carregados);
+        $proximo    = min($limite, $restantes);
+        $filtrosEsc = htmlspecialchars(json_encode($meta['filtros'], JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8');
+        $origemEsc  = htmlspecialchars((string)$meta['origem'], ENT_QUOTES, 'UTF-8');
+        $paginaLimpar = htmlspecialchars($this->obterPaginaConsulta($tipo, (string)$meta['origem']), ENT_QUOTES, 'UTF-8');
+
+        print '<div class="sgha-load-more-bar" data-sgha-paginacao="' . htmlspecialchars($tipo, ENT_QUOTES, 'UTF-8') . '">';
+        print '  <div class="sgha-load-more-info">Exibindo <strong class="sgha-load-more-count">' . $carregados . '</strong> de <strong>' . $total . '</strong> registro' . ($total === 1 ? '' : 's') . '</div>';
+        print '  <div class="d-flex flex-wrap justify-content-center align-items-center gap-2">';
+        if ($restantes > 0) {
+            print '  <button type="button" class="btn btn-outline-primary btn-sm px-4 sgha-btn-carregar-mais"'
+                . ' data-tipo="' . htmlspecialchars($tipo, ENT_QUOTES, 'UTF-8') . '"'
+                . ' data-tbody="' . htmlspecialchars($tbodyId, ENT_QUOTES, 'UTF-8') . '"'
+                . ' data-offset="' . $carregados . '"'
+                . ' data-limite="' . $limite . '"'
+                . ' data-total="' . $total . '"'
+                . ' data-origem="' . $origemEsc . '"'
+                . ' data-filtros="' . $filtrosEsc . '">';
+            print '    <i class="bi bi-arrow-down-circle me-1"></i>Carregar mais (+' . $proximo . ')';
+            print '  </button>';
+        }
+        print '  <a href="index.php?limpar_consulta=' . $paginaLimpar . '" class="btn btn-outline-secondary btn-sm px-3" title="Limpar e ocultar os resultados desta consulta">';
+        print '    <i class="bi bi-x-circle me-1"></i>Fechar consulta';
+        print '  </a>';
+        print '  </div>';
+        print '</div>';
+    }
+
+    /**
+     * Endpoint AJAX unificado para carregar o próximo lote (LIMIT/OFFSET) de qualquer
+     * consulta geral, retornando somente as novas linhas HTML da tabela e as modais
+     * correspondentes àquele lote.
+     */
+    public function carregarMaisConsulta(string $tipo, array $filtros, int $offset, int $limite, string $origem = ''): void
+    {
+        if (session_status() === PHP_SESSION_NONE) {
+            @session_start();
+        }
+        $limite = max(1, min(50, $limite));
+        $offset = max(0, $offset);
+
+        $rowsHtml   = '';
+        $modalsHtml = '';
+        $total      = 0;
+        $loteQtd    = 0;
+
+        // Evita reimprimir a barra de paginação dentro do trecho de linhas AJAX
+        $paginacaoBackup = $this->paginacaoConsulta;
+        $this->paginacaoConsulta = [];
+
+        try {
+            switch ($tipo) {
+                case 'cliente':
+                    $obj = new Cliente();
+                    $nf = $filtros['nome_fantasia'] ?? '';
+                    $rs = $filtros['razao_social'] ?? '';
+                    $cn = $filtros['cnpj_cliente'] ?? '';
+                    $total = $obj->contarClientes($nf, $rs, $cn);
+                    $itens = $obj->consultarCliente($nf, $rs, $cn, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultarCliente($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modal_AlterarCliente(
+                                $valor->id_cliente,
+                                $valor->nome_representante,
+                                $valor->razao_social,
+                                $valor->nome_fantasia,
+                                $valor->cnpj_cliente,
+                                $valor->email,
+                                $valor->limite_credito,
+                                $valor->inscricao_estadual,
+                                $valor->telefones,
+                                $valor->cidade,
+                                $valor->estado,
+                                $valor->bairro,
+                                $valor->cep,
+                                $valor->complemento
+                            );
+                            $this->modal_ExcluirCliente($valor->id_cliente, $valor->nome_fantasia);
+                        }
+                        $this->modalDetalhesCliente($itens);
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'produto':
+                    $obj = new Produto();
+                    $np = $filtros['nome_produto'] ?? '';
+                    $tp = $filtros['id_tipo_produto'] ?? '';
+                    $cr = $filtros['id_cor'] ?? '';
+                    $fn = $filtros['id_fornecedor'] ?? '';
+                    $total = $obj->contarProdutos($np, $tp, $cr, $fn);
+                    $itens = $obj->consultarProduto($np, $tp, $cr, $fn, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultarProduto($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modalAlterarProduto(
+                                $valor->id_produto,
+                                $valor->nome_produto,
+                                $valor->tipo_produto,
+                                $valor->id_tipo_produto,
+                                $valor->id_cor,
+                                $valor->cor,
+                                $valor->composicao,
+                                $valor->quantidade,
+                                $valor->quantidade_minima,
+                                $valor->largura,
+                                $valor->custo_compra,
+                                $valor->valor_venda,
+                                $valor->data_compra,
+                                $valor->ncm_produto,
+                                $valor->fornecedor,
+                                $valor->img_produto,
+                                $valor->id_fornecedor
+                            );
+                            $this->modalExcluirProduto($valor->id_produto, $valor->nome_produto);
+                        }
+                        $this->modalDetalhesProduto($itens);
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'fornecedor':
+                    $obj = new Fornecedor();
+                    $rs = $filtros['razao_social'] ?? null;
+                    $total = $obj->contarFornecedores($rs);
+                    $itens = $obj->consultarFornecedor($rs, null, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultarFornecedor($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modal_AlterarFornecedor($valor->id_fornecedor, $valor->razao_social, $valor->cnpj_fornecedor, $valor->email, $valor->telefones);
+                            $this->modalExcluirFornecedor($valor->id_fornecedor, $valor->razao_social);
+                        }
+                        $this->modalDetalhesFornecedor($itens);
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'cor':
+                    $obj = new Cor();
+                    $nc = $filtros['nome_cor'] ?? null;
+                    $total = $obj->contarCores($nc);
+                    $itens = $obj->consultarCor($nc, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultaCor($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modalAlterarCor($valor->id_cor, $valor->nome_cor);
+                            $this->modalExcluirCor($valor->id_cor, $valor->nome_cor);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'tipo_produto':
+                    $obj = new TipoProduto();
+                    $nt = $filtros['nome_tipo'] ?? null;
+                    $total = $obj->contarTipos($nt);
+                    $itens = $obj->consultarTipo($nt, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultaTipoProduto($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modalAlterarTipoProduto($valor->id_tipo_produto, $valor->nome_tipo);
+                            $this->modalExcluirTipoProduto($valor->id_tipo_produto, $valor->nome_tipo);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'usuario':
+                    $obj = new Usuario();
+                    $nu = $filtros['nome_usuario'] ?? '';
+                    $ip = $filtros['id_perfil'] ?? '';
+                    $total = $obj->contarUsuarios($nu, $ip);
+                    $itens = $obj->ConsultarUsuario($nu, $ip, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultaUsuario($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modal_AlterarUsuario($valor->id_usuario, $valor->nome_usuario, $valor->email, $valor->id_perfil, $valor->cpf, $valor->telefone);
+                            $this->modalExcluirUsuario($valor->id_usuario, $valor->nome_usuario);
+                            $this->modalAlterarSenha($valor->id_usuario, $valor->nome_usuario);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'perfil':
+                    $obj = new Perfil();
+                    $pu = $filtros['perfil_usuario'] ?? null;
+                    $total = $obj->contarPerfis($pu);
+                    $itens = $obj->consultarPerfil($pu, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultaPerfil($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modalAlterarPerfil($valor->id_perfil, $valor->perfil_usuario);
+                            $this->modalExcluirPerfil($valor->id_perfil, $valor->perfil_usuario);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'forma_pagamento':
+                    $obj = new FormaPagamento();
+                    $desc = $filtros['descricao'] ?? null;
+                    $total = $obj->contarFormasPagamento($desc);
+                    $itens = $obj->consultarFormaPagamento($desc, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultarForma_Pagamento($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        foreach ($itens as $valor) {
+                            $this->modalAlterarForma_Pagamento($valor->id_forma_pagamento, $valor->descricao);
+                            $this->modalExcluirForma_Pagamento($valor->id_forma_pagamento, $valor->descricao);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                case 'pedido':
+                    $obj = new Pedido();
+                    $np = $filtros['numero_pedido'] ?? '';
+                    $ic = $filtros['id_cliente'] ?? '';
+                    $cn = $filtros['cliente_nome'] ?? '';
+                    $st = $filtros['status_pedido'] ?? '';
+                    $dp = $filtros['data_pedido'] ?? '';
+                    $fp = $filtros['id_forma_pagamento'] ?? '';
+                    $orig = $origem !== '' ? $origem : 'pedido';
+                    $total = $obj->contarPedidos($np, $ic, $st, $dp, $fp, $cn);
+                    $itens = $obj->consultarPedido($np, $ic, $st, $dp, $fp, $cn, $limite, $offset) ?: [];
+                    $loteQtd = count($itens);
+                    if ($loteQtd > 0) {
+                        ob_start();
+                        $this->tabelaConsultar_Pedido($itens);
+                        $tabelaHtml = ob_get_clean();
+                        if (preg_match('/<tbody[^>]*>(.*?)<\/tbody>/s', $tabelaHtml, $m)) {
+                            $rowsHtml = $m[1];
+                        }
+                        ob_start();
+                        $this->modalDetalhesPedido($itens);
+                        $this->modalAlterarPedido($itens, $orig);
+                        foreach ($itens as $valor) {
+                            $this->modalExcluirPedido($orig, $valor['id_pedido'], $valor['numero_pedido'], $valor['nome_fantasia']);
+                            $this->modalAprovarPedido($orig, $valor['id_pedido'], $valor['numero_pedido'], $valor['nome_fantasia']);
+                            $this->modalFinalizarPedido($orig, $valor['id_pedido'], $valor['numero_pedido'], $valor['nome_fantasia']);
+                            $this->modalCancelarPedido($orig, $valor['id_pedido'], $valor['numero_pedido'], $valor['nome_fantasia']);
+                        }
+                        $modalsHtml = ob_get_clean();
+                    }
+                    break;
+
+                default:
+                    $this->paginacaoConsulta = $paginacaoBackup;
+                    http_response_code(400);
+                    header('Content-Type: application/json; charset=utf-8');
+                    print json_encode(['ok' => false, 'mensagem' => 'Tipo de consulta inválido.']);
+                    return;
+            }
+        } finally {
+            $this->paginacaoConsulta = $paginacaoBackup;
+        }
+
+        $novoOffset = $offset + $loteQtd;
+        header('Content-Type: application/json; charset=utf-8');
+        print json_encode([
+            'ok'             => true,
+            'rowsHtml'       => $rowsHtml,
+            'modalsHtml'     => $modalsHtml,
+            'carregadosLote' => $loteQtd,
+            'novoOffset'     => $novoOffset,
+            'total'          => $total,
+            'temMais'        => $novoOffset < $total,
+        ]);
+    }
+
     // metodo de redirecionar paginas no sistema
     public function redirecionar($pagina)
     {
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) {
+            session_start();
+        }
+
+        $paginasPermitidas = [
+            'principal',
+            'cliente',
+            'produto',
+            'usuario',
+            'pedido',
+            'relatorios',
+            'auditoria',
+            'sobre',
+            'sair'
+        ];
+
+        if (!in_array($pagina, $paginasPermitidas, true)) {
+            $pagina = 'principal';
+        }
+
+        // Controle de acesso por perfil (além da ocultação no menu)
+        $paginasAdmin = ['usuario', 'pedido', 'relatorios'];
+        if (in_array($pagina, $paginasAdmin, true) && !$this->temPermissao(['Administrador', 'Administrador Master'])) {
+            $menu = $this->menu();
+            include_once 'View/principal.php';
+            $this->mostrarMensagemErro("Acesso negado: você não tem permissão para acessar esta página.");
+            return;
+        }
+        if ($pagina === 'auditoria' && !$this->temPermissao(['Administrador Master'])) {
+            $menu = $this->menu();
+            include_once 'View/principal.php';
+            $this->mostrarMensagemErro("Acesso negado: apenas Administrador Master pode acessar Auditoria.");
+            return;
+        }
+
         $menu = $this->menu();
-        include_once 'view/' . $pagina . '.php';
+        include_once 'View/' . $pagina . '.php';
     }
     // calendario
     public function calendario()
@@ -83,6 +803,30 @@ class Controller
 
         return $html;
     }
+
+    /**
+     * Gera a modal padronizada de Calendário reutilizada por todas as Views do sistema.
+     * Evita duplicação da estrutura HTML da modal nas páginas.
+     */
+    public function modalCalendario()
+    {
+        print '<div class="modal fade sgha-modal" id="modalCalendario" tabindex="-1" aria-labelledby="modalCalendarioLabel" aria-hidden="true">';
+        print '  <div class="modal-dialog modal-lg modal-dialog-centered">';
+        print '    <div class="modal-content">';
+        print '      <div class="modal-header sgha-modal-header--primary">';
+        print '        <h5 class="modal-title" id="modalCalendarioLabel"><i class="bi bi-calendar3"></i> Calendário do Mês</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      </div>';
+        print '      <div class="modal-body">';
+        print          $this->calendario();
+        print '      </div>';
+        print '      <div class="modal-footer">';
+        print '        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>';
+        print '      </div>';
+        print '    </div>';
+        print '  </div>';
+        print '</div>';
+    }
     // metodo do layout do pdf de pedidos
     public function gerarPdfPedidos(array $pedidos): void
     {
@@ -150,7 +894,7 @@ class Controller
             // nome do Vendedor
             $nomeUsuario = explode(" ", $pedido->nome_usuario)[0];
 
-            // data e hora formatada 
+            // data e hora formatada
             $pedido->data_pedido = date('d/m/Y H:i:s', strtotime($pedido->data_pedido));
             // Cabeçalho do pedido
             $html .= '<div class="pedido-info">
@@ -242,37 +986,49 @@ class Controller
     public function imprimirPedido($numero_pedido)
     {
         $objPedido = new Pedido();
-        if ($objPedido->buscarPedidosPorNumero($numero_pedido) == true) {
-            $pedidos = $objPedido->buscarPedidosPorNumero($numero_pedido);
+        $pedidos = $objPedido->buscarPedidosPorNumero($numero_pedido);
+        if (!empty($pedidos)) {
             $this->gerarPdfPedidos($pedidos);
         } else {
-            // Inicia a sessão
-            session_start();
             // Carregar o menu
             $menu = $this->menu();
+            // Inclui a view principal
+            include_once 'View/principal.php';
             // Exibir mensagem de erro
-            $this->mostrarMensagemErro("Erro a buscar pedido");
-            // Inclui a mesma view
-            include_once 'view/principa.php';
+            $this->mostrarMensagemErro("Erro ao buscar pedido");
         }
     }
-    // validar usuario
-    public function validar($cpf, $senha)
+    // validar usuario (com suporte à opção "Manter logado")
+    public function validar($cpf, $senha, $manterLogado = false)
     {
         // Instancia a classe Usuario
         $objUsuario = new Usuario();
         // Valida o usuário usando o método que revisamos
         $resultado = $objUsuario->validarLogin($cpf, $senha);
         if ($resultado['validado'] === true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) {
+                session_start();
+            }
+            session_regenerate_id(true);
             // Seta variáveis de sessão
             $_SESSION['usuario']    = $resultado['nome'];
             $_SESSION['perfil']     = $resultado['perfil'];
             $_SESSION['id_usuario'] = $resultado['id_usuario'];
+
+            // Gerencia token persistente conforme escolha do usuário
+            if ($manterLogado) {
+                $token = $objUsuario->criarTokenManterLogado($resultado['id_usuario'], self::DIAS_MANTER_LOGADO);
+                if ($token && !empty($token['cookie'])) {
+                    $this->definirCookieManterLogado($token['cookie'], (int)$token['expira_ts']);
+                }
+            } else {
+                $this->limparCookieManterLogado();
+            }
+
             // Monta o menu
             $menu = $this->menu();
             // Carrega a view principal
-            include_once 'view/principal.php';
+            include_once 'View/principal.php';
         } else {
             // Usuário ou senha inválidos: volta para login com mensagem
             // limpando o chache do navegador
@@ -285,7 +1041,7 @@ class Controller
         }
     }
 
-    // validar sessao
+    // validar sessao (tenta restaurar sessão via cookie seguro "Manter logado" quando aplicável)
     public function validarSessao()
     {
         // limpar cache do navegador
@@ -293,8 +1049,11 @@ class Controller
         header("Cache-Control: post-check=0, pre-check=0", false);
         header("Pragma: no-cache");
 
-        // verifica se sessão está iniciada
-        if (!isset($_SESSION['usuario']) && !isset($_SESSION['perfil'])) {
+        // verifica se sessão está iniciada; caso contrário tenta login persistente
+        if (!isset($_SESSION['usuario']) || !isset($_SESSION['perfil'])) {
+            if ($this->tentarLoginPorCookie()) {
+                return;
+            }
 
             // se for uma chamada de API, não redireciona
             if (defined('IS_API_CALL') && IS_API_CALL === true) {
@@ -313,7 +1072,7 @@ class Controller
     }
 
     // validar cpf
-    function validarCPF($cpf)
+    public function validarCPF($cpf)
     {
         // Remove caracteres não numéricos
         $cpf = preg_replace('/\D/', '', $cpf);
@@ -342,7 +1101,7 @@ class Controller
         return true;
     }
     // validar cnpj
-    function validarCNPJ($cnpj)
+    public function validarCNPJ($cnpj)
     {
         // Remove caracteres não numéricos
         $cnpj = preg_replace('/\D/', '', $cnpj);
@@ -387,7 +1146,7 @@ class Controller
     // permissoes do sistema
     public function temPermissao($perfisPermitidos)
     {
-        $perfilAtual = strtolower(trim($_SESSION['perfil']));
+        $perfilAtual = strtolower(trim($_SESSION['perfil'] ?? ''));
         $perfisPermitidos = array_map('strtolower', $perfisPermitidos);
         return in_array($perfilAtual, $perfisPermitidos);
     }
@@ -399,22 +1158,26 @@ class Controller
         header("Cache-Control: post-check=0, pre-check=0", false);
         header("Pragma: no-cache");
 
+        // Revoga sempre o token e o cookie de "Manter logado" ao sair
+        $this->limparCookieManterLogado();
+
         // Verifica se a sessão está iniciada
-        if (!isset($_SESSION['usuario']) and !isset($_SESSION['perfil'])) {
-            //acesso negado
-            header("location: login.php");
+        if (!isset($_SESSION['usuario']) || !isset($_SESSION['perfil'])) {
+            header("Location: login.php");
+            exit();
         }
 
         // Limpa as variáveis de sessão
         unset($_SESSION['perfil']);
         unset($_SESSION['usuario']);
-        unset($_POST['cpf_cadastro']);
+        unset($_SESSION['cpf_cadastro']);
         unset($_SESSION['cnpj_cadastro']);
         unset($_SESSION['produto']);
         unset($_SESSION['cnpj_cliente']);
         unset($_SESSION['mensagem_erro']);
         unset($_SESSION['mensagem_sucesso']);
         unset($_SESSION['id_usuario']);
+        unset($_SESSION['sgha_ultima_consulta']);
         session_destroy(); // Destrói a sessão
         // Limpa o cache do navegador
         header("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
@@ -424,329 +1187,407 @@ class Controller
         header("Location: login.php");
         exit();
     }
+    /**
+     * Helper centralizado para renderizar modais de feedback (Sucesso ou Erro).
+     * Garante o mesmo padrão visual e comportamento de fechamento automático.
+     *
+     * @param string $titulo   Título exibido no cabeçalho da modal
+     * @param string $mensagem Texto de feedback exibido ao usuário
+     * @param string $tipo     Variante semântica ('success' ou 'danger')
+     * @param string $icone    Classe de ícone Bootstrap Icons
+     */
+    private function renderModalMensagem($titulo, $mensagem, $tipo = 'success', $icone = 'bi-check-circle-fill')
+    {
+        $headerClass = $tipo === 'danger' ? 'sgha-modal-header--danger' : 'sgha-modal-header--success';
+        $alertClass  = $tipo === 'danger' ? 'alert-danger' : 'alert-success';
+        $iconBgClass = $tipo === 'danger' ? 'bg-danger bg-opacity-10 text-danger' : 'bg-success bg-opacity-10 text-success';
+
+        print '<div class="modal fade sgha-modal" id="mensagemModal" tabindex="-1" aria-labelledby="mensagemLabel" aria-hidden="true">';
+        print '  <div class="modal-dialog modal-dialog-centered">';
+        print '    <div class="modal-content">';
+        print '      <div class="modal-header ' . $headerClass . '">';
+        print '        <h5 class="modal-title" id="mensagemLabel">';
+        print '          <i class="bi ' . $icone . '"></i> ' . htmlspecialchars($titulo, ENT_QUOTES, 'UTF-8');
+        print '        </h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      </div>';
+        print '      <div class="modal-body text-center fs-6">';
+        print '        <div class="sgha-confirm-box">';
+        print '          <div class="sgha-confirm-icon ' . $iconBgClass . '"><i class="bi ' . $icone . '"></i></div>';
+        print '          <div class="alert ' . $alertClass . ' mb-0 border-0 bg-opacity-75">' . $mensagem . '</div>';
+        print '        </div>';
+        print '      </div>';
+        print '    </div>';
+        print '  </div>';
+        print '</div>';
+        print '<script>';
+        print '  document.addEventListener("DOMContentLoaded", function() {';
+        print '    var modalElement = document.getElementById("mensagemModal");';
+        print '    if (modalElement && typeof bootstrap !== "undefined") {';
+        print '      var myModal = bootstrap.Modal.getOrCreateInstance(modalElement);';
+        print '      myModal.show();';
+        print '      setTimeout(function () { myModal.hide(); }, 2500);';
+        print '    }';
+        print '  });';
+        print '</script>';
+    }
+
+    /**
+     * Helper centralizado para renderizar todas as modais de confirmação de exclusão do sistema.
+     * Mantém uniformidade visual, acessibilidade e proteção XSS em todas as exclusões.
+     *
+     * @param string $idModal      ID único do elemento modal no DOM
+     * @param string $labelId      ID único do título (aria-labelledby)
+     * @param string $titulo       Título exibido no cabeçalho
+     * @param string $mensagemHtml Mensagem de confirmação (já com valores escapados)
+     * @param array  $hiddenFields Campos ocultos [name => value] enviados no POST
+     * @param string $submitName   Atributo name do botão submit
+     */
+    private function renderModalConfirmacaoExclusao($idModal, $labelId, $titulo, $mensagemHtml, array $hiddenFields, $submitName)
+    {
+        $idModalEsc = htmlspecialchars($idModal, ENT_QUOTES, 'UTF-8');
+        $labelIdEsc = htmlspecialchars($labelId, ENT_QUOTES, 'UTF-8');
+        $tituloEsc  = htmlspecialchars($titulo, ENT_QUOTES, 'UTF-8');
+        $submitEsc  = htmlspecialchars($submitName, ENT_QUOTES, 'UTF-8');
+
+        print '<div class="modal fade sgha-modal" id="' . $idModalEsc . '" tabindex="-1" aria-labelledby="' . $labelIdEsc . '" aria-hidden="true">';
+        print '  <div class="modal-dialog modal-dialog-centered">';
+        print '    <div class="modal-content">';
+        print '      <div class="modal-header sgha-modal-header--danger">';
+        print '        <h5 class="modal-title" id="' . $labelIdEsc . '"><i class="bi bi-trash3-fill"></i> ' . $tituloEsc . '</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      </div>';
+        print '      <div class="modal-body">';
+        print '        <div class="sgha-confirm-box">';
+        print '          <div class="sgha-confirm-icon bg-danger bg-opacity-10 text-danger"><i class="bi bi-exclamation-triangle-fill"></i></div>';
+        print '          <p class="mb-2">' . $mensagemHtml . '</p>';
+        print '          <p class="small text-muted mb-0">Esta ação não poderá ser desfeita.</p>';
+        print '        </div>';
+        print '      </div>';
+        print '      <form action="index.php" method="post">';
+        print '        <div class="modal-footer d-flex justify-content-between">';
+        foreach ($hiddenFields as $campoNome => $campoValor) {
+            print '          <input type="hidden" name="' . htmlspecialchars($campoNome, ENT_QUOTES, 'UTF-8') . '" value="' . htmlspecialchars((string)$campoValor, ENT_QUOTES, 'UTF-8') . '">';
+        }
+        print '          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Cancelar</button>';
+        print '          <button type="submit" name="' . $submitEsc . '" class="btn btn-danger"><i class="bi bi-trash3 me-1"></i>Excluir</button>';
+        print '        </div>';
+        print '      </form>';
+        print '    </div>';
+        print '  </div>';
+        print '</div>';
+    }
+
     // modal de mensagem de sucesso
     public function mostrarMensagemSucesso($mensagem)
     {
-        print '<div class="modal fade" id="mensagemModal" tabindex="-1" aria-labelledby="mensagemLabel" aria-hidden="true">';
-        print '  <div class="modal-dialog modal-dialog-centered modal-default">';
-        print '    <div class="modal-content shadow rounded-4 border-success">';
-        print '      <div class="modal-header bg-success text-white rounded-top-4">';
-        print '        <h5 class="modal-title d-flex align-items-center" id="mensagemLabel">';
-        print '          <i class="bi bi-check-circle-fill me-2 fs-4"></i> Sucesso';
-        print '        </h5>';
-        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '      </div>';
-        print '      <div class="modal-body text-center fs-6">';
-        print '        <div class="alert alert-success mb-0 border-0 bg-opacity-75">';
-        print            $mensagem;
-        print '        </div>';
-        print '      </div>';
-        print '    </div>';
-        print '  </div>';
-        print '</div>';
-        print '<script>';
-        print '  document.addEventListener("DOMContentLoaded", function() {';
-        print '    var modalElement = document.getElementById("mensagemModal");';
-        print '    var myModal = new bootstrap.Modal(modalElement);';
-        print '    myModal.show();';
-        print '    setTimeout(function () {';
-        print '      myModal.hide();';
-        print '    }, 2500);';
-        print '  });';
-        print '</script>';
+        $this->renderModalMensagem('Sucesso', $mensagem, 'success', 'bi-check-circle-fill');
     }
+
     // modal de mensagem de erro
     public function mostrarMensagemErro($mensagem)
     {
-        print '<div class="modal fade" id="mensagemModal" tabindex="-1" aria-labelledby="mensagemLabel" aria-hidden="true">';
-        print '  <div class="modal-dialog modal-dialog-centered modal-default">';
-        print '    <div class="modal-content shadow rounded-4 border-danger">';
-        print '      <div class="modal-header bg-danger text-white rounded-top-4">';
-        print '        <h5 class="modal-title d-flex align-items-center" id="mensagemLabel">';
-        print '          <i class="bi bi-x-circle-fill me-2 fs-4"></i> Erro';
-        print '        </h5>';
-        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '      </div>';
-        print '      <div class="modal-body text-center fs-6">';
-        print '        <div class="alert alert-danger mb-0 border-0 bg-opacity-75">';
-        print            $mensagem;
-        print '        </div>';
-        print '      </div>';
-        print '    </div>';
-        print '  </div>';
-        print '</div>';
-        print '<script>';
-        print '  document.addEventListener("DOMContentLoaded", function() {';
-        print '    var modalElement = document.getElementById("mensagemModal");';
-        print '    var myModal = new bootstrap.Modal(modalElement);';
-        print '    myModal.show();';
-        print '    setTimeout(function () {';
-        print '      myModal.hide();';
-        print '    }, 2500);';
-        print '  });';
-        print '</script>';
+        $this->renderModalMensagem('Erro', $mensagem, 'danger', 'bi-x-circle-fill');
     }
 
-    //menu dinamico
-    //menu dinamico
-
-    public function menu() {
-
-        // 1. Capturar e preparar as variáveis de sessão
-
-        $usuarioNome = htmlspecialchars($_SESSION['usuario'], ENT_QUOTES, 'UTF-8');
-
+    // menu dinamico (retorna HTML válido para ser inserido dentro do <body> nas Views)
+    public function menu()
+    {
+        // 1. Capturar e preparar as variáveis de sessão com fallback seguro
+        $usuarioNome   = htmlspecialchars($_SESSION['usuario'] ?? 'Usuário', ENT_QUOTES, 'UTF-8');
         // Adiciona o perfil (com um fallback seguro)
+        $perfilUsuario = htmlspecialchars($_SESSION['perfil'] ?? '', ENT_QUOTES, 'UTF-8');
+        $avatarUrl     = 'https://ui-avatars.com/api/?name=' . urlencode($usuarioNome) . '&background=ffffff&color=0369a1&rounded=true&size=36';
 
-        $perfilUsuario = htmlspecialchars($_SESSION['perfil'], ENT_QUOTES, 'UTF-8');
+        // Identifica a aba ativa com base na query string atual para destacar no menu
+        $paginaAtual = 'principal';
+        foreach (['cliente', 'produto', 'usuario', 'pedido', 'relatorios', 'auditoria', 'sobre', 'principal'] as $rota) {
+            if (isset($_GET[$rota])) {
+                $paginaAtual = $rota;
+                break;
+            }
+        }
 
-
-
-        $avatarUrl = 'https://ui-avatars.com/api/?name=' . urlencode($usuarioNome) . '&background=ffffff&color=0d6efd&rounded=true&size=32';
-
-
-
-        print '<header class="bg-primary shadow-sm">';
-
-        print ' <nav class="container navbar navbar-expand-lg navbar-dark py-2">';
-
-
+        $html  = '<header class="sgha-navbar sticky-top shadow-sm">';
+        $html .= '  <nav class="container-fluid container-xl navbar navbar-expand-lg navbar-dark py-2">';
 
         // Logo
-
-        print ' <a class="navbar-brand fw-bold text-white d-flex align-items-center" href="index.php?principal">';
-
-        print ' <i class="fas fa-chart-line me-2"></i> Sistema SG3S';
-
-        print ' </a>';
-
-
+        $html .= '    <a class="navbar-brand fw-bold text-white d-flex align-items-center gap-2" href="index.php?principal">';
+        $html .= '      <img src="assets/img/logo.jpg" alt="Logo Sistema SGHA" class="sgha-brand-logo" />';
+        $html .= '      <span>Sistema SGHA</span>';
+        $html .= '    </a>';
 
         // Botão Mobile (com atributos de acessibilidade)
+        $html .= '    <button class="navbar-toggler border-0" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Alternar navegação">';
+        $html .= '      <span class="navbar-toggler-icon"></span>';
+        $html .= '    </button>';
 
-        print ' <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Alternar navegação">';
-
-        print ' <span class="navbar-toggler-icon"></span>';
-
-        print ' </button>';
-
-
-
-        print ' <div class="collapse navbar-collapse" id="navbarNav">';
-
-
+        $html .= '    <div class="collapse navbar-collapse" id="navbarNav">';
 
         // --- Seção do Usuário/Perfil (MOBILE ONLY) ---
-
         // Adiciona o nome do usuário e o perfil visível APENAS em telas pequenas (d-lg-none)
-
-        print ' <div class="d-lg-none text-white p-3 border-bottom border-secondary mb-2">';
-
-        print ' <div class="d-flex align-items-center">';
-
-        print ' <img src="' . $avatarUrl . '" alt="avatar" class="rounded-circle me-2" />';
-
-        print ' <div>';
-
-        print ' <strong class="d-block">' . $usuarioNome . '</strong>';
-
-        // Perfil do Usuário
-
-        print ' <p></p><small class="text-secondary fw-semibold">' . $perfilUsuario . '</small>';
-
-        print ' </div>';
-
-        print ' </div>';
-
-        print ' </div>';
-
+        $html .= '      <div class="d-lg-none text-white p-3 border-bottom border-white border-opacity-25 mb-2 mt-2 rounded-3 bg-white bg-opacity-10">';
+        $html .= '        <div class="d-flex align-items-center">';
+        $html .= '          <img src="' . $avatarUrl . '" alt="avatar" class="rounded-circle me-2 shadow-sm" width="36" height="36" />';
+        $html .= '          <div>';
+        $html .= '            <strong class="d-block lh-sm">' . $usuarioNome . '</strong>';
+        $html .= '            <small class="text-white-50 fw-semibold">' . $perfilUsuario . '</small>';
+        $html .= '          </div>';
+        $html .= '        </div>';
+        $html .= '      </div>';
         // ------------------------------------------------
 
-
-
-        print ' <ul class="navbar-nav d-flex align-items-center gap-2">';
-
-
+        $html .= '      <ul class="navbar-nav d-flex align-items-lg-center gap-1 gap-lg-2 my-2 my-lg-0">';
 
         // Links principais (o restante do menu de links segue normal)
-
         $links = [
-
             ['principal', 'fas fa-home', 'Início'],
-
             ['cliente', 'fas fa-user', 'Cliente'],
-
             ['produto', 'fas fa-box', 'Produto']
-
         ];
 
-
+        // Links administrativos
+        if ($this->temPermissao(['Administrador', 'Administrador Master'])) {
+            $links[] = ['usuario', 'fas fa-users', 'Usuário'];
+            $links[] = ['pedido', 'fas fa-shopping-bag', 'Pedidos'];
+            $links[] = ['relatorios', 'fas fa-chart-bar', 'Relatórios'];
+            if ($perfilUsuario === 'Administrador Master') {
+                $links[] = ['auditoria', 'fas fa-shield-alt', 'Auditoria'];
+            }
+        }
 
         foreach ($links as $link) {
-
-            print ' <li class="nav-item">';
-
-            // No mobile, os botões 'btn-outline-light' podem ficar feios/grandes. Podemos trocar para 'nav-link'
-
-            // para melhor leitura no menu colapsado, mas manterei o btn-outline-light para consistência.
-
-            print ' <a href="index.php?' . $link[0] . '" class="btn btn-outline-light fw-semibold"><i class="' . $link[1] . ' me-1"></i> ' . $link[2] . '</a>';
-
-            print ' </li>';
+            $ativo = ($paginaAtual === $link[0]) ? ' active' : '';
+            $html .= '        <li class="nav-item">';
+            $html .= '          <a href="index.php?' . $link[0] . '" class="btn sgha-nav-btn' . $ativo . '"><i class="' . $link[1] . ' me-1"></i> ' . $link[2] . '</a>';
+            $html .= '        </li>';
         }
-
-
-
-        // Links administrativos
-
-        if ($this->temPermissao(['Administrador', 'Administrador Master'])) {
-
-            $adminLinks = [
-
-                ['usuario', 'fas fa-users', 'Usuário'],
-
-                ['pedido', 'fas fa-shopping-bag', 'Pedidos'],
-
-                ['relatorios', 'fas fa-warehouse', 'Relatórios'],
-
-            ];
-
-            if ($perfilUsuario === 'Administrador Master') {
-
-                $adminLinks[] = ['auditoria', 'fas fa-search', 'Auditoria'];
-            }
-
-            foreach ($adminLinks as $link) {
-
-                print ' <li class="nav-item">';
-
-                print ' <a href="index.php?' . $link[0] . '" class="btn btn-outline-light fw-semibold"><i class="' . $link[1] . ' me-1"></i> ' . $link[2] . '</a>';
-
-                print ' </li>';
-            }
-        }
-
-
 
         // Calendário
+        $html .= '        <li class="nav-item">';
+        $html .= '          <a href="#" class="btn sgha-nav-btn" data-bs-toggle="modal" data-bs-target="#modalCalendario">';
+        $html .= '            <i class="fas fa-calendar-alt me-1"></i> Calendário';
+        $html .= '          </a>';
+        $html .= '        </li>';
 
-        print ' <li class="nav-item">';
-
-        print ' <a href="#" class="btn btn-outline-light fw-semibold" data-bs-toggle="modal" data-bs-target="#modalCalendario">';
-
-        print ' <i class="fas fa-calendar-alt me-1"></i> Calendário';
-
-        print ' </a>';
-
-        print ' </li>';
-
-
+        // Sobre o Sistema
+        $sobreAtivo = ($paginaAtual === 'sobre') ? ' active' : '';
+        $html .= '        <li class="nav-item">';
+        $html .= '          <a href="index.php?sobre" class="btn sgha-nav-btn' . $sobreAtivo . '">';
+        $html .= '            <i class="fas fa-info-circle me-1"></i> Sobre';
+        $html .= '          </a>';
+        $html .= '        </li>';
 
         // ------------------------------------------------
-
         // Novo item de 'Sair' para o Mobile
-
         // O item 'Sair' estava escondido dentro do dropdown, que não é acessível no menu colapsado (mobile).
-
         // Adicionei um link direto para 'Sair' apenas para mobile.
-
-        print ' <li class="nav-item d-lg-none mt-2">';
-
-        print ' <a class="btn btn-danger fw-semibold" href="index.php?sair">';
-
-        print ' <i class="fas fa-sign-out-alt me-1"></i> Sair do Sistema';
-
-        print ' </a>';
-
-        print ' </li>';
-
+        $html .= '        <li class="nav-item d-lg-none mt-2">';
+        $html .= '          <a class="btn btn-danger fw-semibold w-100" href="index.php?sair">';
+        $html .= '            <i class="fas fa-sign-out-alt me-1"></i> Sair do Sistema';
+        $html .= '          </a>';
+        $html .= '        </li>';
         // ------------------------------------------------
 
-
-
-        print '</ul>';
-
-
+        $html .= '      </ul>';
 
         // Container final (notificações + usuário) - Alinhar à direita
-
         // d-flex e ms-auto garantem que o restante do conteúdo empurre os links para a direita em telas grandes
-
-        print ' <div class="ms-auto d-flex align-items-center gap-3">';
-
-
+        $html .= '      <div class="ms-auto d-flex align-items-center gap-3 mt-2 mt-lg-0">';
 
         // Notificações
-
-        // Mantido como estava.
-
-        print ' <div class="nav-item dropdown">';
-
-        print ' <a class="nav-link position-relative" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">';
-
-        print ' <i class="fas fa-bell fa-lg text-white"></i>';
-
-        print ' <span id="contadorNotificacoes" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger shadow-sm" style="font-size: 0.65rem; display:none;">0</span>';
-
-        print ' </a>';
-
-        print ' <ul id="listaNotificacoes" class="dropdown-menu dropdown-menu-end shadow-sm p-2" style="width: 420px; max-height: 600px; overflow-y: auto;">';
-
-        print ' </ul>';
-
-        print ' </div>';
-
-
+        $html .= '        <div class="nav-item dropdown">';
+        $html .= '          <a class="nav-link position-relative sgha-bell-btn" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false" aria-label="Notificações">';
+        $html .= '            <i class="fas fa-bell fa-lg text-white"></i>';
+        $html .= '            <span id="contadorNotificacoes" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger shadow-sm" style="font-size: 0.65rem; display:none;">0</span>';
+        $html .= '          </a>';
+        $html .= '          <ul id="listaNotificacoes" class="dropdown-menu dropdown-menu-end shadow-lg p-2 sgha-notif-dropdown"></ul>';
+        $html .= '        </div>';
 
         // Linha separadora (apenas em telas grandes)
-
-        print ' <div class="vr d-none d-lg-block"></div>';
-
-
+        $html .= '        <div class="vr text-white opacity-50 d-none d-lg-block"></div>';
 
         // Usuário (Apenas em telas Grandes - d-none em telas pequenas)
+        $html .= '        <div class="dropdown d-none d-lg-block">';
+        $html .= '          <a class="d-flex align-items-center text-white text-decoration-none dropdown-toggle sgha-user-pill" href="#" id="usuarioDropdown" data-bs-toggle="dropdown" aria-expanded="false">';
+        $html .= '            <img src="' . $avatarUrl . '" alt="avatar" class="rounded-circle me-2 shadow-sm" width="34" height="34" />';
+        $html .= '            <div class="text-start lh-sm">';
+        $html .= '              <strong class="d-block small">' . $usuarioNome . '</strong>';
+        $html .= '              <small class="text-white-50" style="font-size: 0.72rem;">' . $perfilUsuario . '</small>';
+        $html .= '            </div>';
+        $html .= '          </a>';
+        $html .= '          <ul class="dropdown-menu dropdown-menu-end shadow border-0 rounded-3 mt-2" aria-labelledby="usuarioDropdown">';
+        $html .= '            <li><a class="dropdown-item text-danger fw-semibold" href="index.php?sair"><i class="fas fa-sign-out-alt me-2"></i> Sair</a></li>';
+        $html .= '          </ul>';
+        $html .= '        </div>';
 
-        print ' <div class="dropdown d-none d-lg-block">'; // d-none d-lg-block: Oculta em mobile, mostra a partir de 'lg'
+        $html .= '      </div>'; // fecha container notificações + usuário
+        $html .= '    </div>'; // fecha collapse
+        $html .= '  </nav>';
+        $html .= '</header>';
 
-        print ' <a class="d-flex align-items-center text-white text-decoration-none dropdown-toggle" href="#" id="usuarioDropdown" data-bs-toggle="dropdown" aria-expanded="false">';
-
-        print ' <img src="' . $avatarUrl . '" alt="avatar" class="rounded-circle me-2" />';
-
-        print ' <div>';
-
-        print ' <strong class="d-block">' . $usuarioNome . '</strong>';
-
-        // Perfil do Usuário no Desktop
-
-        print ' <small class="text-black fw-semibold">' . $perfilUsuario . '</small>';
-
-        print ' </div>';
-
-        print ' </a>';
-
-        print ' <ul class="dropdown-menu dropdown-menu-end shadow" aria-labelledby="usuarioDropdown">';
-
-        print ' <li><a class="dropdown-item" href="index.php?sair"><i class="fas fa-sign-out-alt me-2 text-danger"></i> Sair</a></li>';
-
-        print ' </ul>';
-
-        print ' </div>';
-
-
-
-        print ' </div>'; // fecha container notificações + usuário
-
-        print ' </div>'; // fecha collapse
-
-        print ' </nav>';
-
-        print ' </header>';
+        return $html;
     }
 
     // USUARIO
 
+    /**
+     * Monta o conteúdo organizado e explicativo (HTML + texto puro) do e-mail de recuperação de senha.
+     *
+     * @param string $senha       Senha temporária acessível gerada pelo sistema.
+     * @param string $nomeUsuario Nome do usuário para personalização da saudação.
+     * @return array{assunto: string, html: string, texto: string}
+     */
+    public function montarEmailRecuperacao($senha, $nomeUsuario = ''): array
+    {
+        $primeiroNome = trim((string)$nomeUsuario) !== ''
+            ? explode(' ', trim((string)$nomeUsuario))[0]
+            : 'usuário';
+        $nomeEsc = htmlspecialchars($primeiroNome, ENT_QUOTES, 'UTF-8');
+        $senhaEsc = htmlspecialchars((string)$senha, ENT_QUOTES, 'UTF-8');
+        $dataHora = date('d/m/Y \à\s H:i');
+        $anoAtual = date('Y');
+
+        $assunto = 'Recuperação de Senha - Sistema SGHA';
+
+        $html = <<<HTML
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+  <meta charset="UTF-8">
+  <title>{$assunto}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9;padding:28px 14px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #cbd5e1;box-shadow:0 8px 24px rgba(15,23,42,0.08);">
+          <!-- Cabeçalho -->
+          <tr>
+            <td style="background:linear-gradient(135deg,#0f172a,#1e293b);padding:26px 32px;text-align:left;border-bottom:3px solid #0284c7;">
+              <p style="margin:0 0 6px;font-size:12px;letter-spacing:1.2px;text-transform:uppercase;color:#7dd3fc;font-weight:700;">Sistema SGHA</p>
+              <h1 style="margin:0;font-size:22px;line-height:1.3;color:#ffffff;font-weight:700;">Recuperação de Senha</h1>
+            </td>
+          </tr>
+
+          <!-- Corpo principal -->
+          <tr>
+            <td style="padding:30px 32px;">
+              <p style="margin:0 0 14px;font-size:16px;line-height:1.5;color:#0f172a;">
+                Olá, <strong>{$nomeEsc}</strong>!
+              </p>
+              <p style="margin:0 0 22px;font-size:14px;line-height:1.65;color:#334155;">
+                Recebemos uma solicitação de recuperação de senha para a sua conta no <strong>Sistema SGHA</strong> em <strong>{$dataHora}</strong>.
+                Geramos uma nova <strong>senha temporária acessível</strong> para que você consiga acessar o sistema normalmente:
+              </p>
+
+              <!-- Caixa com a senha temporária -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 24px;">
+                <tr>
+                  <td style="background-color:#f0f9ff;border:1px solid #bae6fd;border-left:4px solid #0284c7;border-radius:10px;padding:18px 20px;text-align:center;">
+                    <p style="margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:0.8px;color:#0369a1;font-weight:700;">
+                      Sua nova senha temporária
+                    </p>
+                    <p style="margin:0;font-family:'Consolas','Courier New',monospace;font-size:26px;font-weight:700;letter-spacing:2px;color:#0f172a;">
+                      {$senhaEsc}
+                    </p>
+                    <p style="margin:8px 0 0;font-size:12px;color:#475569;">
+                      Respeite letras maiúsculas, minúsculas, números e símbolo ao digitar.
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Passo a passo -->
+              <h2 style="margin:0 0 12px;font-size:15px;color:#0f172a;font-weight:700;">
+                Como acessar e definir sua senha pessoal
+              </h2>
+              <ol style="margin:0 0 22px;padding-left:20px;font-size:14px;line-height:1.7;color:#334155;">
+                <li style="margin-bottom:6px;">Acesse a tela de login do <strong>Sistema SGHA</strong> informando seu CPF cadastrado e a senha temporária acima.</li>
+                <li style="margin-bottom:6px;">No menu superior, acesse <strong>Usuários</strong>, localize o seu cadastro e clique em <strong>Alterar Senha</strong>.</li>
+                <li>Digite a senha temporária deste e-mail no campo <strong>Sua senha atual</strong> e cadastre uma nova senha de sua preferência.</li>
+              </ol>
+
+              <!-- Regras de senha -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 22px;">
+                <tr>
+                  <td style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:16px 18px;">
+                    <p style="margin:0 0 8px;font-size:13px;font-weight:700;color:#0f172a;">
+                      Requisitos ao criar sua nova senha:
+                    </p>
+                    <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.65;color:#475569;">
+                      <li>Entre <strong>8 e 12 caracteres</strong> (sem espaços);</li>
+                      <li>Pelo menos <strong>1 letra maiúscula</strong> (A–Z);</li>
+                      <li>Pelo menos <strong>1 número</strong> (0–9);</li>
+                      <li>Pelo menos <strong>1 símbolo</strong> (ex.: @, #, !, $, *).</li>
+                    </ul>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Aviso de segurança -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td style="background-color:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;border-radius:8px;padding:14px 16px;">
+                    <p style="margin:0;font-size:13px;line-height:1.55;color:#92400e;">
+                      <strong>Aviso de segurança:</strong> por precaução, todas as sessões anteriores conectadas com "Manter logado" foram encerradas.
+                      Se você não solicitou esta recuperação, entre em contato imediatamente com o administrador do sistema.
+                    </p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Rodapé -->
+          <tr>
+            <td style="background-color:#f8fafc;border-top:1px solid #e2e8f0;padding:18px 32px;text-align:center;">
+              <p style="margin:0 0 4px;font-size:12px;color:#64748b;">
+                &copy; {$anoAtual} Sistema SGHA — Sistema de Gestão Integrada.
+              </p>
+              <p style="margin:0;font-size:11px;color:#94a3b8;">
+                Este é um e-mail automático. Por favor, não responda a esta mensagem.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+HTML;
+
+        $texto = "SISTEMA SGHA - RECUPERAÇÃO DE SENHA\n"
+            . "==================================================\n\n"
+            . "Olá, {$primeiroNome}!\n\n"
+            . "Recebemos uma solicitação de recuperação de senha para a sua conta no Sistema SGHA em {$dataHora}.\n\n"
+            . "SUA NOVA SENHA TEMPORÁRIA:\n"
+            . "  {$senha}\n\n"
+            . "COMO ACESSAR E DEFINIR SUA SENHA PESSOAL:\n"
+            . "1. Acesse a tela de login do Sistema SGHA usando seu CPF cadastrado e a senha temporária acima.\n"
+            . "2. No menu superior, acesse Usuários, localize o seu cadastro e clique em Alterar Senha.\n"
+            . "3. Informe a senha temporária deste e-mail no campo 'Sua senha atual' e defina sua nova senha.\n\n"
+            . "REQUISITOS PARA A NOVA SENHA:\n"
+            . "- Entre 8 e 12 caracteres (sem espaços)\n"
+            . "- Pelo menos 1 letra maiúscula (A-Z)\n"
+            . "- Pelo menos 1 número (0-9)\n"
+            . "- Pelo menos 1 símbolo (ex.: @, #, !, $, *)\n\n"
+            . "AVISO DE SEGURANÇA:\n"
+            . "Por precaução, eventuais sessões anteriores conectadas com 'Manter logado' foram encerradas.\n"
+            . "Se você não solicitou esta recuperação, avise imediatamente o administrador do sistema.\n\n"
+            . "--\n"
+            . "Sistema SGHA (E-mail automático, não responda).";
+
+        return [
+            'assunto' => $assunto,
+            'html'    => $html,
+            'texto'   => $texto,
+        ];
+    }
+
     // funcao de envio de email
-    function enviarEmailRecuperacao($email, $senha)
+    public function enviarEmailRecuperacao($email, $senha, $nomeUsuario = '')
     {
         $mail = new PHPMailer(true);
         try {
@@ -764,18 +1605,21 @@ class Controller
             // Remetente
             $mail->setFrom(
                 getenv('MAIL_FROM'),
-                getenv('MAIL_FROM_NAME')
+                getenv('MAIL_FROM_NAME') ?: 'Sistema SGHA'
             );
+
+            // Monta o e-mail organizado e explicativo (HTML + texto alternativo)
+            $conteudo = $this->montarEmailRecuperacao($senha, $nomeUsuario);
 
             // Destinatário e conteúdo
             $mail->addAddress($email);
             $mail->isHTML(true);
-            $mail->Subject = 'Recuperação de Senha - Sistema SG3S';
-            $mail->Body    = "<p>Olá,</p><p>Sua nova senha é: <strong>{$senha}</strong></p>";
+            $mail->Subject = $conteudo['assunto'];
+            $mail->Body    = $conteudo['html'];
+            $mail->AltBody = $conteudo['texto'];
             $mail->CharSet = 'UTF-8';
             $mail->send();
             return true;
-            exit();
         } catch (Exception $e) {
             error_log("Erro ao enviar e-mail de recuperação: {$mail->ErrorInfo}");
             return false;
@@ -790,16 +1634,16 @@ class Controller
     {
         // Instancia o objeto de usuário (Model)
         $objUsuario = new Usuario();
-        //Verifica se o email consta no sistema
-        $emailExiste = $objUsuario->validarEmail($email);
+        // Verifica se o e-mail consta no sistema e obtém o nome do usuário
+        $dadosUsuario = $objUsuario->buscarUsuarioPorEmail($email);
         // Se o e-mail não foi encontrado no banco de dados
-        if ($emailExiste == false) {
+        if (empty($dadosUsuario)) {
             // Define a mensagem de erro
             $this->mostrarMensagemErro("Usuário não encontrado!");
             include_once 'recuperarSenha.php';
             exit();
         }
-        //ALTERAÇÃO: Gerar a nova senha segura.
+        // Gera uma nova senha temporária acessível que cumpre a política de 8 a 12 caracteres
         $novaSenha = $this->gerarNovaSenha();
         // Chamamos o método para alterar a senha no banco e guardamos o resultado.
         $alterouSenha = $objUsuario->alterarSenhaRecuperacao($email, $novaSenha);
@@ -808,55 +1652,57 @@ class Controller
             include_once 'recuperarSenha.php';
             exit();
         }
-        $enviouEmail = $this->enviarEmailRecuperacao($email, $novaSenha);
+        $nomeUsuario = $dadosUsuario['nome_usuario'] ?? '';
+        $enviouEmail = $this->enviarEmailRecuperacao($email, $novaSenha, $nomeUsuario);
         if ($enviouEmail == false) {
             $this->mostrarMensagemErro("Erro ao enviar o e-mail de recuperação. Tente novamente.");
             include_once 'recuperarSenha.php';
             exit();
         } else {
-            $this->mostrarMensagemSucesso("Uma nova senha foi enviada para o e-mail cadastrado!");
+            $this->mostrarMensagemSucesso("Uma nova senha temporária foi enviada para o e-mail cadastrado!");
             include_once 'login.php';
             exit();
         }
     }
 
     /**
-     * Gera uma senha aleatória segura de 12 caracteres.
-     * Regras:
-     *  - 12 caracteres
-     *  - pelo menos 1 letra maiúscula
-     *  - pelo menos 1 letra minúscula
-     *  - pelo menos 1 número
-     *  - pelo menos 1 símbolo (!@#$%^&*()_+-=[]{})
-     * @return string A senha gerada.
+     * Gera uma senha temporária acessível e fácil de digitar para recuperação de conta.
+     * Padrão: Palavra legível (4-5 letras, inicial maiúscula) + símbolo simples + 4 dígitos sem ambiguidade.
+     * Regras garantidas:
+     *  - Entre 8 e 12 caracteres (9 a 10 caracteres)
+     *  - Pelo menos 1 letra maiúscula
+     *  - Números (sem 0 e 1 para evitar confusão com O e l/I)
+     *  - Símbolo simples de digitar (@, #, !, $, *)
+     *
+     * @return string A senha temporária acessível gerada.
      */
-    private function gerarNovaSenha()
+    public function gerarNovaSenha()
     {
-        // Conjuntos de caracteres
-        $letrasMaiusculas = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-        $letrasMinusculas = 'abcdefghijklmnopqrstuvwxyz';
-        $numeros = '0123456789';
-        $simbolos = '!@#$%^&*()_+-=[]{}|';
+        // Palavras curtas, sem acentos e fáceis de ler/digitar em celular e computador
+        $palavras = [
+            'Alfa', 'Azul', 'Base', 'Bela', 'Brisa', 'Caju', 'Casa', 'Celo', 'Cima', 'Claro',
+            'Copa', 'Duna', 'Eixo', 'Faro', 'Fino', 'Flor', 'Foco', 'Galo', 'Gama', 'Gelo',
+            'Giro', 'Lago', 'Leme', 'Lima', 'Lote', 'Luar', 'Lupa', 'Mapa', 'Mata', 'Mesa',
+            'Meta', 'Mina', 'Moda', 'Muro', 'Nave', 'Neve', 'Nexo', 'Norte', 'Nota', 'Nuvem',
+            'Obra', 'Onda', 'Ouro', 'Pato', 'Pena', 'Pico', 'Pino', 'Polo', 'Ponte', 'Porta',
+            'Prata', 'Raio', 'Ramo', 'Rede', 'Remo', 'Rima', 'Rota', 'Sala', 'Sede', 'Selo',
+            'Seta', 'Sino', 'Solis', 'Soma', 'Talo', 'Tela', 'Tema', 'Tera', 'Teto', 'Tubo',
+            'Vaga', 'Vale', 'Vaso', 'Vela', 'Vento', 'Vera', 'Vida', 'Viga', 'Vila', 'Zona'
+        ];
+        // Símbolos diretos e fáceis de encontrar em qualquer teclado
+        $simbolosFaceis = ['@', '#', '!', '$', '*'];
+        // Dígitos sem 0 e 1 para evitar confusão visual com O, l ou I
+        $digitosClaros = '23456789';
 
-        // Garantir ao menos um de cada tipo
-        $senha = '';
-        $senha .= $letrasMaiusculas[random_int(0, strlen($letrasMaiusculas) - 1)];
-        $senha .= $letrasMinusculas[random_int(0, strlen($letrasMinusculas) - 1)];
-        $senha .= $numeros[random_int(0, strlen($numeros) - 1)];
-        $senha .= $simbolos[random_int(0, strlen($simbolos) - 1)];
-
-        // Combinar todos os caracteres possíveis para o restante
-        $todos = $letrasMaiusculas . $letrasMinusculas . $numeros . $simbolos;
-
-        // Completar até 12 caracteres
-        for ($i = strlen($senha); $i < 12; $i++) {
-            $senha .= $todos[random_int(0, strlen($todos) - 1)];
+        $palavra = $palavras[random_int(0, count($palavras) - 1)];
+        $simbolo = $simbolosFaceis[random_int(0, count($simbolosFaceis) - 1)];
+        $numeros = '';
+        for ($i = 0; $i < 4; $i++) {
+            $numeros .= $digitosClaros[random_int(0, strlen($digitosClaros) - 1)];
         }
 
-        // Embaralhar a senha final
-        $senha = str_shuffle($senha);
-
-        return $senha;
+        // Exemplos gerados: Norte@4829, Brisa#7394, Prata!5286 (9 ou 10 caracteres)
+        return $palavra . $simbolo . $numeros;
     }
 
     // verificar se o usuario ja existe
@@ -864,25 +1710,15 @@ class Controller
     {
         // instanciando a classe usuario
         $objUsuario = new Usuario();
-        $objUsuario->consultarUsuarioCpf($cpf);
         // verficando a existencia no banco de dados
-        if ($objUsuario->consultarUsuarioCpf($cpf) == true) {
-            // iniciando a sessao
-            session_start();
-            // incluido menu
+        if ($objUsuario->consultarUsuarioCpf($cpf)) {
             $menu = $this->menu();
-            // incluido a view do usuario
-            include_once 'view/usuario.php';
-            // exibindo mensagem de erro
+            include_once 'View/usuario.php';
             $this->mostrarMensagemErro("Usuário já cadastrado");
         } else {
-            // iniciando a sessao
-            session_start();
-            // incluido menu
             $menu = $this->menu();
-            // pegando o valor do parametro cpf
             $_SESSION['cpf_cadastro'] = $cpf;
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
         }
     }
     /**
@@ -890,14 +1726,14 @@ class Controller
      */
     public function modal_cadastroUsuario()
     {
-        print '<div class="modal fade" id="modal_usuario" tabindex="-1" aria-labelledby="modalUsuarioLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="modal_usuario" tabindex="-1" aria-labelledby="modalUsuarioLabel" aria-hidden="true">';
         print '<div class="modal-dialog modal-lg modal-dialog-centered">';
         print '<div class="modal-content">';
 
         // Cabeçalho da modal
-        print '<div class="modal-header">';
-        print '<h6 class="modal-title" id="modalUsuarioLabel">Novo Usuário</h6>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<div class="modal-header sgha-modal-header--primary">';
+        print '<h5 class="modal-title" id="modalUsuarioLabel"><i class="bi bi-person-plus-fill"></i> Novo Usuário</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo da modal
@@ -955,18 +1791,19 @@ class Controller
         print '<legend class="float-none w-auto px-2">Segurança</legend>';
         print '<div class="row g-2">';
 
-        // --- CAMPO SENHA AJUSTADO ---
+        // --- CAMPO SENHA AJUSTADO (8 a 12 caracteres, maiúscula, número e símbolo) ---
         print '<div class="col-md-6">';
         print '<label for="senha_cadastro" class="form-label">Senha *</label>';
         print '<div class="input-group">';
         print '<input type="password" class="form-control" id="senha_cadastro" name="senha"
-                    required autocomplete="new-password" placeholder="Mínimo 12 caracteres"
-                    minlength="12">';
-        // Atributos 'pattern' e 'title' removidos
+                    required autocomplete="new-password" placeholder="Entre 8 e 12 caracteres"
+                    minlength="8" maxlength="12">';
+        // Atributos 'pattern' e 'title' removidos (validado dinamicamente via JS e no backend)
         print '<span class="input-group-text bg-white" style="cursor: pointer;" onclick="toggleSenha(\'_cadastro\', false)">';
         print '<i class="fas fa-eye" id="toggleSenhaIcon_cadastro"></i>';
         print '</span>';
         print '</div>'; // fecha input-group
+        print '<div class="form-text small text-muted">8 a 12 caracteres com maiúscula, número e símbolo.</div>';
         // O feedback do JS será inserido aqui dinamicamente
         print '</div>';
 
@@ -976,7 +1813,7 @@ class Controller
         print '<div class="input-group">';
         print '<input type="password" class="form-control" id="confSenha_cadastro" name="confSenha"
                     required autocomplete="new-password" placeholder="Repita a nova senha"
-                    minlength="12">';
+                    minlength="8" maxlength="12">';
         // Atributos 'oninput' e 'title' removidos
         print '<span class="input-group-text bg-white" style="cursor: pointer;" onclick="toggleSenha(\'_cadastro\', true)">';
         print '<i class="fas fa-eye" id="toggleConfSenhaIcon_cadastro"></i>';
@@ -1029,67 +1866,74 @@ class Controller
         $objUsuario = new Usuario();
         // Validação do CPF
         if ($this->validarCPF($cpf) == false) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             $this->mostrarMensagemErro("CPF inválido");
             exit();
         } else {
             // Invocar o método da classe Usuario para cadastrar o usuário
             if ($objUsuario->cadastrarUsuario($nome_usuario, $email_usuario, $senhaHash, $id_perfil, $telefone, $cpf) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/usuario.php';
+                include_once 'View/usuario.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Usuário cadastrado com sucesso");
                 exit();
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/usuario.php';
+                include_once 'View/usuario.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao cadastrar usuário");
                 exit();
             }
         }
     }
-    // metodo de alterar a senha
-    public function alterar_Senha($id_usuario, $nova_senha)
+    // metodo de alterar a senha (exige confirmação com a própria senha atual do usuário logado)
+    public function alterar_Senha($id_usuario, $nova_senha, $senha_atual = null)
     {
         // Instancia a classe Usuario
         $objUsuario = new Usuario();
-        // Tenta alterar a senha
-        if ($objUsuario->alterarSenha($id_usuario, $nova_senha) == true) {
-            // Inicia a sessão
-            session_start();
-            $menu = $this->menu();
-            include_once 'view/usuario.php';
-            $this->mostrarMensagemSucesso("Senha do usuario alterada com sucesso");
+        // Tenta alterar a senha validando a senha atual do usuário autenticado
+        $retorno = $objUsuario->alterarSenha($id_usuario, $nova_senha, $senha_atual);
+        $menu = $this->menu();
+        include_once 'View/usuario.php';
+        if ($retorno === true) {
+            $this->mostrarMensagemSucesso("Senha do usuário alterada com sucesso");
         } else {
-            // Inicia a sessão
-            session_start();
-            $menu = $this->menu();
-            include_once 'view/usuario.php';
-            $this->mostrarMensagemErro("Erro ao alterar a senha do usuario");
+            $msg = is_string($retorno) ? $retorno : "Erro ao alterar a senha do usuário";
+            $this->mostrarMensagemErro($msg);
         }
     }
     /**
      * Gera a modal para Alterar Senha de um usuário específico.
+     * Exige a senha atual do usuário logado para autorizar a alteração (própria ou de terceiros).
      */
     public function modalAlterarSenha($id_usuario, $nome_usuario)
     {
-        print '<div class="modal fade" id="alterar_senha' . $id_usuario . '" tabindex="-1" aria-labelledby="alterarSenhaLabel' . $id_usuario . '" aria-hidden="true">';
+        $idLogado = $_SESSION['id_usuario'] ?? null;
+        $ehProprioUsuario = ($idLogado !== null && (int)$idLogado === (int)$id_usuario);
+        $nomeSeguro = htmlspecialchars((string)$nome_usuario, ENT_QUOTES, 'UTF-8');
+        $labelSenhaAtual = $ehProprioUsuario
+            ? 'Sua senha atual *'
+            : 'Sua senha atual (confirmação de segurança) *';
+        $ajudaSenhaAtual = $ehProprioUsuario
+            ? 'Informe sua senha atual para confirmar a alteração.'
+            : 'Por segurança, informe a SUA própria senha para autorizar a alteração da senha deste usuário.';
+
+        print '<div class="modal fade sgha-modal" id="alterar_senha' . $id_usuario . '" tabindex="-1" aria-labelledby="alterarSenhaLabel' . $id_usuario . '" aria-hidden="true">';
         print '   <div class="modal-dialog modal-dialog-centered">';
-        print '     <div class="modal-content rounded-3 shadow-sm">';
+        print '     <div class="modal-content">';
 
         // Cabeçalho
-        print '       <div class="modal-header bg-primary text-white">';
-        print '         <h5 class="modal-title" id="alterarSenhaLabel' . $id_usuario . '"><i class="bi bi-lock-fill me-2"></i>Alterar Senha</h5>';
-        print '         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>';
+        print '       <div class="modal-header sgha-modal-header--edit">';
+        print '         <h5 class="modal-title" id="alterarSenhaLabel' . $id_usuario . '"><i class="bi bi-lock-fill"></i> Alterar Senha</h5>';
+        print '         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '       </div>';
 
         // Corpo
@@ -1097,34 +1941,53 @@ class Controller
         // Adicionado 'novalidate' para desativar a validação nativa do HTML5
         print '         <form action="index.php" method="post" novalidate>';
 
-        print '           <h6 class="text-muted text-uppercase mb-3">Nova senha para:</h6>';
-        print '           <div class="alert alert-secondary text-center fw-bold mb-4">' . $nome_usuario . '</div>';
+        print '           <h6 class="text-muted text-uppercase mb-2 small fw-bold">Alterar senha de:</h6>';
+        print '           <div class="alert alert-secondary text-center fw-bold py-2 mb-3">' . $nomeSeguro . '</div>';
 
-        // --- CAMPO SENHA AJUSTADO ---
+        // --- CAMPO SENHA ATUAL DO USUÁRIO LOGADO (OBRIGATÓRIO PARA AUTORIZAÇÃO) ---
         print '           <div class="mb-3">';
-        print '             <label for="senha' . $id_usuario . '" class="form-label">Nova senha*</label>';
+        print '             <label for="senhaAtual' . $id_usuario . '" class="form-label">' . $labelSenhaAtual . '</label>';
         print '             <div class="input-group">';
-        print '               <input type="password" class="form-control form-control-lg" id="senha' . $id_usuario . '" name="senha"
+        print '               <span class="input-group-text bg-white"><i class="bi bi-shield-lock text-primary"></i></span>';
+        print '               <input type="password" class="form-control" id="senhaAtual' . $id_usuario . '" name="senha_atual"
                                 required
-                                minlength="12"
-                                placeholder="Mínimo 12 caracteres"
+                                placeholder="Digite sua senha atual"
+                                autocomplete="current-password">';
+        print '               <span class="input-group-text bg-white" style="cursor: pointer;" onclick="toggleSenhaCampo(\'senhaAtual' . $id_usuario . '\', \'toggleSenhaAtualIcon' . $id_usuario . '\')">';
+        print '                 <i class="fas fa-eye" id="toggleSenhaAtualIcon' . $id_usuario . '"></i>';
+        print '               </span>';
+        print '             </div>';
+        print '             <div class="form-text small text-muted">' . $ajudaSenhaAtual . '</div>';
+        print '           </div>';
+
+        // --- CAMPO NOVA SENHA AJUSTADO (8 a 12 caracteres, maiúscula, número e símbolo) ---
+        print '           <div class="mb-3">';
+        print '             <label for="senha' . $id_usuario . '" class="form-label">Nova senha *</label>';
+        print '             <div class="input-group">';
+        print '               <input type="password" class="form-control" id="senha' . $id_usuario . '" name="senha"
+                                required
+                                minlength="8"
+                                maxlength="12"
+                                placeholder="Entre 8 e 12 caracteres"
                                 autocomplete="new-password">';
-        // Atributos 'pattern' e 'title' removidos
+        // Atributos 'pattern' e 'title' removidos (validado dinamicamente via JS e no backend)
         print '               <span class="input-group-text bg-white" style="cursor: pointer;" onclick="toggleSenha(' . $id_usuario . ', false)">';
         print '                 <i class="fas fa-eye" id="toggleSenhaIcon' . $id_usuario . '"></i>';
         print '               </span>';
         print '             </div>';
+        print '             <div class="form-text small text-muted">Entre 8 e 12 caracteres, com letra maiúscula, número e símbolo.</div>';
         // O feedback do JS será inserido aqui dinamicamente
         print '           </div>';
 
-        // --- CAMPO CONFIRMAR SENHA AJUSTADO ---
+        // --- CAMPO CONFIRMAR NOVA SENHA AJUSTADO ---
         print '           <div class="mb-4">';
-        print '             <label for="confSenha' . $id_usuario . '" class="form-label">Confirmar nova senha*</label>';
+        print '             <label for="confSenha' . $id_usuario . '" class="form-label">Confirmar nova senha *</label>';
         print '             <div class="input-group">';
-        print '               <input type="password" class="form-control form-control-lg" id="confSenha' . $id_usuario . '" name="confSenha" 
-                                required 
-                                minlength="12" 
-                                placeholder="Repita a nova senha" 
+        print '               <input type="password" class="form-control" id="confSenha' . $id_usuario . '" name="confSenha"
+                                required
+                                minlength="8"
+                                maxlength="12"
+                                placeholder="Repita a nova senha"
                                 autocomplete="new-password">';
         // Atributos 'oninput' e 'title' removidos
         print '               <span class="input-group-text bg-white" style="cursor: pointer;" onclick="toggleSenha(' . $id_usuario . ', true)">';
@@ -1151,30 +2014,22 @@ class Controller
         print '   </div>';   // modal-dialog
         print '</div>';     // modal
     }
-    // consultar usuario
+    // consultar usuario (com limite inicial + botão Carregar mais)
     public function consultar_Usuario($nome_usuario, $id_perfil)
     {
         // Instancia a classe Usuario
         $objUsuario = new Usuario();
-        // Verifica se há resultados
-        if ($objUsuario->ConsultarUsuario($nome_usuario, $id_perfil) == true) {
-            // Inicia a sessão
-            session_start();
-            // Carregar o menu
-            $resultado = $objUsuario->ConsultarUsuario($nome_usuario, $id_perfil);
-            // menu
+        $total = $objUsuario->contarUsuarios($nome_usuario, $id_perfil);
+        $resultado = $objUsuario->ConsultarUsuario($nome_usuario, $id_perfil, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($resultado)) {
+            $this->registrarPaginacao('usuario', ['nome_usuario' => $nome_usuario, 'id_perfil' => $id_perfil], count($resultado), $total);
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
         } else {
-            // Inicia a sessão
-            session_start();
-            // Carregar o menu
+            $this->limparConsultaAtiva('usuario');
             $menu = $this->menu();
-            // Exibir mensagem de erro
+            include_once 'View/usuario.php';
             $this->mostrarMensagemErro("Usuário não encontrado");
-            // Inclui a mesma view
-            include_once 'view/usuario.php';
         }
     }
     // =======================
@@ -1186,9 +2041,9 @@ class Controller
 
         // Validação do CPF
         if ($this->validarCPF($cpf) == false) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             $this->mostrarMensagemErro("CPF inválido");
             return;
         }
@@ -1196,9 +2051,9 @@ class Controller
         // Chama o método do model
         $retorno = $objUsuario->alterarUsuario($id_usuario, $nome_usuario, $email, $id_perfil, $cpf, $telefone);
 
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $menu = $this->menu();
-        include_once 'view/usuario.php';
+        include_once 'View/usuario.php';
 
         if ($retorno === true) {
             $this->mostrarMensagemSucesso("Usuário alterado com sucesso");
@@ -1214,9 +2069,9 @@ class Controller
         // Chama o método do model
         $retorno = $objUsuario->excluirUsuario($id_usuario);
 
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $menu = $this->menu();
-        include_once 'view/usuario.php';
+        include_once 'View/usuario.php';
 
         if ($retorno === true) {
             $this->mostrarMensagemSucesso("Usuário excluído com sucesso");
@@ -1240,7 +2095,7 @@ class Controller
         print '<th scope="col">Ações</th>';
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_usuario">';
 
         // Armazena os dados do usuário logado para facilitar a leitura do código
         $id_usuario_logado = $_SESSION['id_usuario'];
@@ -1252,9 +2107,9 @@ class Controller
             $partesNome = explode(" ", $nomeCompleto);
 
             // 2. Pega o primeiro nome
-            $primeironome = $partesNome[0];
+            $primeironome = $partesNome[0] ?? '';
 
-            $sobrenome = $partesNome[1];
+            $sobrenome = $partesNome[1] ?? '';
 
             $perfil_usuario_linha = $valor->perfil_usuario; // Perfil do usuário na linha atual
 
@@ -1310,18 +2165,19 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('usuario', 'tbody_consulta_usuario');
     }
     // modal de alterar usuario
     public function modal_AlterarUsuario($id_usuario, $nome_usuario, $email, $id_perfil, $cpf, $telefone)
     {
-        print '<div class="modal fade" id="alterar_usuario' . $id_usuario . '" tabindex="-1" aria-labelledby="alterarUsuarioLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_usuario' . $id_usuario . '" tabindex="-1" aria-labelledby="alterarUsuarioLabel' . $id_usuario . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-lg modal-dialog-centered">';
         print '<div class="modal-content">';
 
         // Cabeçalho da modal
-        print '<div class="modal-header">';
-        print '<h6 class="modal-title" id="modalUsuarioAlterarLabel">Alterar Usuário</h6>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<div class="modal-header sgha-modal-header--edit">';
+        print '<h5 class="modal-title" id="alterarUsuarioLabel' . $id_usuario . '"><i class="bi bi-pencil-square"></i> Alterar Usuário</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo da modal
@@ -1416,42 +2272,35 @@ class Controller
     // modal de excluir usuario
     public function modalExcluirUsuario($id_usuario, $nome_usuario)
     {
-        print '<div class="modal fade" id="excluir_usuario' . $id_usuario . '" tabindex="-1" aria-labelledby="excluirUsuarioLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirUsuarioLabel">Excluir Usuário</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir o usuário <strong>' . $nome_usuario . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_usuario" value="' . $id_usuario . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_usuario" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $nomeSeguro = htmlspecialchars($nome_usuario, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_usuario' . $id_usuario,
+            'excluirUsuarioLabel' . $id_usuario,
+            'Excluir Usuário',
+            'Tem certeza que deseja excluir o usuário <strong>' . $nomeSeguro . '</strong>?',
+            ['id_usuario' => $id_usuario],
+            'excluir_usuario'
+        );
     }
-    // select de usuarios
+    // select de usuarios (com cache em memória por requisição para evitar 4 consultas repetidas na página de auditoria)
     public function selectUsuario($id_usuario = null)
     {
-        $objUsuario = new Usuario();
-        // Invocar o método da classe Usuario para consultar os perfis de usuário
-        $resultado = $objUsuario->consultarUsuario(null, null);
+        if ($this->cacheUsuarios === null) {
+            $objUsuario = new Usuario();
+            // Invocar o método da classe Usuario para consultar os usuários
+            $this->cacheUsuarios = $objUsuario->consultarUsuario(null, null) ?: [];
+        }
+        $resultado = $this->cacheUsuarios;
         print '<label for="usuario" class="form-label"> Usuário: </label>';
         print '<select name="id_usuario" class="form-select" aria-label="Default select example" required>';
         print '<option selected value="">Selecione o Usuario </option>';
-        foreach ($resultado as $key => $valor) {
-            if ($valor->id_usuario == $id_usuario) {
-                print '<option selected value="' . $valor->id_usuario . '">' . $valor->nome_usuario . '</option>';
-            } else {
-                print '<option value="' . $valor->id_usuario . '">' . $valor->nome_usuario . '</option>';
+        if (!empty($resultado) && is_array($resultado)) {
+            foreach ($resultado as $key => $valor) {
+                if ($valor->id_usuario == $id_usuario) {
+                    print '<option selected value="' . htmlspecialchars($valor->id_usuario) . '">' . htmlspecialchars($valor->nome_usuario) . '</option>';
+                } else {
+                    print '<option value="' . htmlspecialchars($valor->id_usuario) . '">' . htmlspecialchars($valor->nome_usuario) . '</option>';
+                }
             }
         }
         print '</select>';
@@ -1464,58 +2313,51 @@ class Controller
     {
         $objPerfil = new Perfil();
         if ($objPerfil->consultarPerfil($perfil_usuario) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Perfil de usuário já cadastrado");
             exit();
         } else {
             // Invocar o método da classe Usuario para cadastrar o perfil de usuário
             if ($objPerfil->cadastrarPerfil($perfil_usuario) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/usuario.php';
+                include_once 'View/usuario.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Perfil de usuário cadastrado com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/usuario.php';
+                include_once 'View/usuario.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao cadastrar Perfil de Usuário");
             }
         }
     }
-    // consultar perfil
+    // consultar perfil (com limite inicial + botão Carregar mais)
     public function consultar_Perfil($perfil_usuario)
     {
         // Instancia a classe Perfil
         $objPerfil = new Perfil();
-        // Invocar o método
-        if ($objPerfil->consultarPerfil($perfil_usuario) == true) {
-            // Inicia a sessão
-            session_start();
-            // Carrega os dados do perfil
-            $perfil = $objPerfil->consultarPerfil($perfil_usuario);
-            // Menu
+        $total = $objPerfil->contarPerfis($perfil_usuario);
+        $perfil = $objPerfil->consultarPerfil($perfil_usuario, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($perfil)) {
+            $this->registrarPaginacao('perfil', ['perfil_usuario' => $perfil_usuario], count($perfil), $total);
             $menu = $this->menu();
-            // Inclui a view
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
         } else {
-            // Inicia a sessão
-            session_start();
+            $this->limparConsultaAtiva('usuario');
             $menu = $this->menu();
-            // Inclui a view
-            include_once 'view/usuario.php';
-            // Mostrar mensagem de erro
-            $this->mostrarMensagemErro("Erro ao consultar Perfil");
+            include_once 'View/usuario.php';
+            $this->mostrarMensagemErro("Perfil não encontrado");
         }
     }
     // Altera perfil
@@ -1526,20 +2368,20 @@ class Controller
         // Invocar o método
         if ($objPerfil->alterarPerfil($id_perfil, $perfil_usuario) == true) {
             // Inicia a sessão
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Perfil alterado com sucesso");
         } else {
             // Inicia a sessão
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao alterar Perfil");
         }
@@ -1552,20 +2394,20 @@ class Controller
         // Invocar o método
         if ($objPerfil->excluirPerfil($id_perfil) == true) {
             // Inicia a sessão
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Perfil excluído com sucesso");
         } else {
             // Inicia a sessão
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/usuario.php';
+            include_once 'View/usuario.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Não é possível excluir este perfil, pois existem usuários associados a ele.");
         }
@@ -1583,7 +2425,7 @@ class Controller
         print '<th scope="col">Ações</th>';
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_perfil">';
 
         // Perfil do usuário logado
         $perfil_usuario_logado = $_SESSION['perfil'];
@@ -1602,8 +2444,8 @@ class Controller
             if ($perfil_da_linha !== 'Administrador Master' && $perfil_da_linha !== 'Administrador') {
 
                 // Exibe os botões normalmente para os demais perfis
-                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_perfil' . $valor->id_perfil . '"><i class="bi bi-pencil-square"></i></button>';
-                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_perfil' . $valor->id_perfil . '"><i class="bi bi-trash"></i></button>';
+                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_perfil' . $valor->id_perfil . '" title="Alterar Perfil"><i class="bi bi-pencil-square"></i></button>';
+                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_perfil' . $valor->id_perfil . '" title="Excluir Perfil"><i class="bi bi-trash"></i></button>';
             }
 
             print '</div>';
@@ -1614,19 +2456,20 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('perfil', 'tbody_consulta_perfil');
     }
 
     // modal de alterar Perfil de Usuario
     public function modalAlterarPerfil($id_perfil, $perfil_usuario)
     {
-        print '<div class="modal fade" id="alterar_perfil' . $id_perfil . '" tabindex="-1" aria-labelledby="alterarPerfilLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_perfil' . $id_perfil . '" tabindex="-1" aria-labelledby="alterarPerfilLabel' . $id_perfil . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-default modal-dialog-centered">';
         print '<div class="modal-content">';
 
         // Cabeçalho da modal
-        print '<div class="modal-header">';
-        print '<h6 class="modal-title" id="modalPerfilAlterarLabel">Alterar Perfil</h6>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<div class="modal-header sgha-modal-header--edit">';
+        print '<h5 class="modal-title" id="alterarPerfilLabel' . $id_perfil . '"><i class="bi bi-pencil-square"></i> Alterar Perfil</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo da modal
@@ -1680,47 +2523,37 @@ class Controller
     // modal de excluir perfil
     public function modalExcluirPerfil($id_perfil, $perfil_usuario)
     {
-        print '<div class="modal fade" id="excluir_perfil' . $id_perfil . '" tabindex="-1" aria-labelledby="excluirPerfilLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirPerfilLabel">Excluir Perfil</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir o perfil <strong>' . $perfil_usuario . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_perfil" value="' . $id_perfil . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_perfil" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $perfilSeguro = htmlspecialchars($perfil_usuario, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_perfil' . $id_perfil,
+            'excluirPerfilLabel' . $id_perfil,
+            'Excluir Perfil',
+            'Tem certeza que deseja excluir o perfil <strong>' . $perfilSeguro . '</strong>?',
+            ['id_perfil' => $id_perfil],
+            'excluir_perfil'
+        );
     }
     // select com dados da classe Perfil_Usuario
     public function select_perfilUsuario($id_perfil = null)
     {
         $objUsuario = new Perfil();
-        // Invocar o método da classe Usuario para consultar os perfis de usuário
-        $resultado = $objUsuario->consultarPerfil(null, null);
+        // Invocar o método da classe Perfil para consultar os perfis de usuário
+        $resultado = $objUsuario->consultarPerfil(null);
 
         print '<label for="usuario" class="form-label">Perfil de Usuário: </label>';
         print '<select name="id_perfil" class="form-select" aria-label="Default select example" required>';
         print '<option selected value="">Selecione um Perfil</option>';
-        foreach ($resultado as $key => $valor) {
-            if ($valor->perfil_usuario == 'Administrador Master' && !$this->temPermissao(['Administrador Master'])) {
-                continue;
-            }
+        if (!empty($resultado) && is_array($resultado)) {
+            foreach ($resultado as $key => $valor) {
+                if ($valor->perfil_usuario == 'Administrador Master' && !$this->temPermissao(['Administrador Master'])) {
+                    continue;
+                }
 
-            if ($valor->id_perfil == $id_perfil) {
-                print '<option selected value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
-            } else {
-                print '<option value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                if ($valor->id_perfil == $id_perfil) {
+                    print '<option selected value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                } else {
+                    print '<option value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                }
             }
         }
 
@@ -1729,22 +2562,24 @@ class Controller
     public function select_perfilUsuarioConsulta($id_perfil = null)
     {
         $objUsuario = new Perfil();
-        // Invocar o método da classe Usuario para consultar os perfis de usuário
-        $resultado = $objUsuario->consultarPerfil(null, null);
+        // Invocar o método da classe Perfil para consultar os perfis de usuário
+        $resultado = $objUsuario->consultarPerfil(null);
 
         print '<label for="usuario" class="form-label">Perfil de Usuário: </label>';
         print '<select name="id_perfil" class="form-select" aria-label="Default select example">';
         print '<option selected value="">Selecione um Perfil</option>';
 
-        foreach ($resultado as $key => $valor) {
-            if ($valor->perfil_usuario == 'Administrador Master' && !$this->temPermissao(['Administrador Master'])) {
-                continue;
-            }
+        if (!empty($resultado) && is_array($resultado)) {
+            foreach ($resultado as $key => $valor) {
+                if ($valor->perfil_usuario == 'Administrador Master' && !$this->temPermissao(['Administrador Master'])) {
+                    continue;
+                }
 
-            if ($valor->id_perfil == $id_perfil) {
-                print '<option selected value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
-            } else {
-                print '<option value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                if ($valor->id_perfil == $id_perfil) {
+                    print '<option selected value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                } else {
+                    print '<option value="' . htmlspecialchars($valor->id_perfil) . '">' . htmlspecialchars($valor->perfil_usuario) . '</option>';
+                }
             }
         }
 
@@ -1756,40 +2591,28 @@ class Controller
     // consultar cnpj do fornecedor
     public function consultarFornecedor_Cnpj($cnpj_fornecedor)
     {
-        // instanciando a classe usuario
         $objFornecedor = new Fornecedor();
-        $objFornecedor->consultarFornecedorCnpj($cnpj_fornecedor);
-        // verficando a existencia no banco de dados
-        if ($objFornecedor->consultarFornecedorCnpj($cnpj_fornecedor) == true) {
-            // iniciando a sessao
-            session_start();
-            // incluido menu
+        if ($objFornecedor->consultarFornecedorCnpj($cnpj_fornecedor)) {
             $menu = $this->menu();
-            // incluido a view do usuario
-            include_once 'view/produto.php';
-            // exibindo mensagem de erro
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Fornecedor já cadastrado");
         } else {
-            // iniciando a sessao
-            session_start();
-            // incluido menu
             $menu = $this->menu();
-            // pegando o valor do parametro cpf
             $_SESSION['cnpj_cadastro'] = $cnpj_fornecedor;
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         }
     }
     // modal de cadastro de fornecedor
     public function modal_CadastroFornecedor()
     {
-        print '<div class="modal fade" id="modal_fornecedor" tabindex="-1" aria-labelledby="modalFornecedorLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="modal_fornecedor" tabindex="-1" aria-labelledby="modalFornecedorLabel" aria-hidden="true">';
         print '  <div class="modal-dialog modal-dialog-centered modal-lg">';
         print '    <div class="modal-content">';
 
         // Cabeçalho
-        print '      <div class="modal-header">';
-        print '        <h6 class="modal-title" id="modalFornecedorLabel">Novo Fornecedor</h6>';
-        print '        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      <div class="modal-header sgha-modal-header--primary">';
+        print '        <h5 class="modal-title" id="modalFornecedorLabel"><i class="bi bi-truck"></i> Novo Fornecedor</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '      </div>';
 
         // Corpo da modal
@@ -1880,29 +2703,21 @@ class Controller
             });
         </script>';
     }
-    //Consultar Fornecedor
+    //Consultar Fornecedor (com limite inicial + botão Carregar mais)
     public function consultar_Fornecedor($razao_social)
     {
         $objFornecedor = new Fornecedor();
-        // Invocar o método da classe Fornecedor para consultar os fornecedores
-        if ($objFornecedor->consultarFornecedor($razao_social) == true) {
-            // Inicia a sessão
-            session_start();
-            // Carregar o menu
-            $fornecedor = $objFornecedor->consultarFornecedor($razao_social);
-            // menu
+        $total = $objFornecedor->contarFornecedores($razao_social);
+        $fornecedor = $objFornecedor->consultarFornecedor($razao_social, null, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($fornecedor)) {
+            $this->registrarPaginacao('fornecedor', ['razao_social' => $razao_social], count($fornecedor), $total);
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         } else {
-            // Inicia a sessão
-            session_start();
-            // Carregar o menu
+            $this->limparConsultaAtiva('produto');
             $menu = $this->menu();
-            // Exibir mensagem de erro
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Fornecedor não encontrado");
-            // Inclui a mesma view
-            include_once 'view/produto.php';
         }
     }
     // cadastrar fornecedor
@@ -1915,9 +2730,9 @@ class Controller
         // instancia a classe
         $objFornecedor = new Fornecedor();
         if ($this->validarCNPJ($cnpj) == false) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("CNPJ inválido");
         } else {
             // Invocar o método da classe Usuario para cadastrar o perfil de usuário
@@ -1927,19 +2742,19 @@ class Controller
                 $email,
                 $telefones
             ) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Fornecedor cadastrado com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao cadastrar Fornecedor");
             }
@@ -1957,9 +2772,9 @@ class Controller
         $objFornecedor = new Fornecedor();
         // usand o metodo de validar cnpj e o metodo de cadastrar fornecedor
         if ($this->validarCNPJ($cnpj) == false) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("CNPJ inválido");
         } else {
             // Invocar o método da classe Usuario para cadastrar o perfil de usuário
@@ -1970,19 +2785,19 @@ class Controller
                 $email,
                 $telefones
             ) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Fornecedor alterado com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao alterar Fornecedor");
             }
@@ -1990,7 +2805,7 @@ class Controller
     }
     public function excluir_Fornecedor($id_fornecedor)
     {
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $objFornecedor = new Fornecedor();
 
         // Recebe o retorno estruturado da função
@@ -1998,7 +2813,7 @@ class Controller
 
         // Carrega menu e view
         $menu = $this->menu();
-        include_once 'view/produto.php';
+        include_once 'View/produto.php';
 
         // Exibe mensagem
         if ($resultado['sucesso']) {
@@ -2011,14 +2826,14 @@ class Controller
     // Modal de Alterar Fornecedor
     public function modal_AlterarFornecedor($id_fornecedor, $razao_social, $cnpj, $email, $telefones)
     {
-        print '<div class="modal fade" id="alterar_fornecedor' . $id_fornecedor . '" tabindex="-1" aria-labelledby="alterarFornecedorLabel' . $id_fornecedor . '" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_fornecedor' . $id_fornecedor . '" tabindex="-1" aria-labelledby="alterarFornecedorLabel' . $id_fornecedor . '" aria-hidden="true">';
         print '  <div class="modal-dialog modal-lg modal-dialog-centered">';
         print '    <div class="modal-content">';
 
         // Cabeçalho
-        print '      <div class="modal-header">';
-        print '        <h6 class="modal-title" id="alterarFornecedorLabel' . $id_fornecedor . '">Alterar Fornecedor</h6>';
-        print '        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      <div class="modal-header sgha-modal-header--edit">';
+        print '        <h5 class="modal-title" id="alterarFornecedorLabel' . $id_fornecedor . '"><i class="bi bi-pencil-square"></i> Alterar Fornecedor</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '      </div>';
 
         // Corpo
@@ -2156,27 +2971,15 @@ class Controller
     // modal excluir fornecedor
     public function modalExcluirFornecedor($id_fornecedor, $razao_social)
     {
-        print '<div class="modal fade" id="excluir_fornecedor' . $id_fornecedor . '" tabindex="-1" aria-labelledby="excluirFornecedorLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirFornecedorLabel">Excluir Fornecedor</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print '<p>Tem certeza que deseja excluir o fornecedor <strong>' . $razao_social . '</strong>?</p>';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_fornecedor" value="' . $id_fornecedor . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_fornecedor" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $razaoSegura = htmlspecialchars($razao_social, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_fornecedor' . $id_fornecedor,
+            'excluirFornecedorLabel' . $id_fornecedor,
+            'Excluir Fornecedor',
+            'Tem certeza que deseja excluir o fornecedor <strong>' . $razaoSegura . '</strong>?',
+            ['id_fornecedor' => $id_fornecedor],
+            'excluir_fornecedor'
+        );
     }
     // tabela de consulta de Fornecedor
     public function tabelaConsultarFornecedor($fornecedor)
@@ -2196,7 +2999,7 @@ class Controller
 
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_fornecedor">';
 
         foreach ($fornecedor as $valor) {
             print '<tr>';
@@ -2206,13 +3009,13 @@ class Controller
 
             print '<td>';
             print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_fornecedor' . $valor->id_fornecedor . '">
+            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_fornecedor' . $valor->id_fornecedor . '" title="Alterar Fornecedor">
                     <i class="bi bi-pencil-square"></i>
                    </button>';
-            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_fornecedor' . $valor->id_fornecedor . '">
+            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_fornecedor' . $valor->id_fornecedor . '" title="Excluir Fornecedor">
                     <i class="bi bi-trash"></i>
                    </button>';
-            print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_fornecedor' . $valor->id_fornecedor . '">
+            print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_fornecedor' . $valor->id_fornecedor . '" title="Detalhes do Fornecedor">
                     <i class="bi bi-eye"></i>
                    </button>';
             print '</div>';
@@ -2225,8 +3028,9 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('fornecedor', 'tbody_consulta_fornecedor');
     }
-    // modal de detalhes de um único fornecedor
+    // modal de detalhes de um único fornecedor (layout organizado em cabeçalho resumo + seções)
     public function modalDetalhesFornecedor($fornecedor)
     {
         if (empty($fornecedor)) return;
@@ -2251,86 +3055,89 @@ class Controller
                 }
             }
 
+            $razaoEsc = htmlspecialchars($valor->razao_social ?? '', ENT_QUOTES, 'UTF-8');
+            $cnpjFmt  = htmlspecialchars($this->aplicarMascaraCNPJ($valor->cnpj_fornecedor ?? ''), ENT_QUOTES, 'UTF-8');
+            $emailEsc = htmlspecialchars($valor->email ?? '', ENT_QUOTES, 'UTF-8');
+            $chipsCel = !empty($celular)
+                ? '<div class="sgha-chip-list">' . implode('', array_map(fn($n) => '<span class="sgha-chip"><i class="bi bi-phone"></i>' . htmlspecialchars($n, ENT_QUOTES, 'UTF-8') . '</span>', $celular)) . '</div>'
+                : '<span class="text-muted fw-normal">Não informado</span>';
+            $chipsFixo = !empty($fixo)
+                ? '<div class="sgha-chip-list">' . implode('', array_map(fn($n) => '<span class="sgha-chip"><i class="bi bi-telephone"></i>' . htmlspecialchars($n, ENT_QUOTES, 'UTF-8') . '</span>', $fixo)) . '</div>'
+                : '<span class="text-muted fw-normal">Não informado</span>';
+
             print '
-        <div class="modal fade" id="detalhes_fornecedor' . $valor->id_fornecedor . '" tabindex="-1"
-            aria-labelledby="detalhesFornecedorLabel' . $valor->id_fornecedor . '" aria-hidden="true">
-            <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal fade sgha-modal" id="detalhes_fornecedor' . (int)$valor->id_fornecedor . '" tabindex="-1"
+            aria-labelledby="detalhesFornecedorLabel' . (int)$valor->id_fornecedor . '" aria-hidden="true">
+            <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
                 <div class="modal-content">
 
-                    <div class="modal-header bg-info text-white">
-                        <h5 class="modal-title" id="detalhesFornecedorLabel' . $valor->id_fornecedor . '">
-                            Detalhes do Fornecedor
+                    <div class="modal-header sgha-modal-header--info">
+                        <h5 class="modal-title" id="detalhesFornecedorLabel' . (int)$valor->id_fornecedor . '">
+                            <i class="bi bi-building"></i> Detalhes do Fornecedor
                         </h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
                     </div>
 
                     <div class="modal-body">
-                        <div class="container text-center">
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Razão Social:</strong><br>' . htmlspecialchars($valor->razao_social) . '</div>
-                                <div class="col-md-6"><strong>CNPJ:</strong><br>' . $this->aplicarMascaraCNPJ($valor->cnpj_fornecedor) . '</div>
+                        <div class="sgha-detail-hero">
+                            <div class="sgha-detail-hero-main">
+                                <div class="sgha-detail-avatar"><i class="bi bi-truck"></i></div>
+                                <div>
+                                    <h6 class="sgha-detail-hero-title">' . $razaoEsc . '</h6>
+                                    <div class="sgha-detail-hero-sub">Fornecedor #' . (int)$valor->id_fornecedor . '</div>
+                                </div>
                             </div>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Email:</strong><br>' . htmlspecialchars($valor->email) . '</div>
+                            <div class="sgha-detail-kpi">
+                                <span class="sgha-detail-kpi-label">CNPJ</span>
+                                <span class="sgha-detail-kpi-value text-dark fs-6">' . $cnpjFmt . '</span>
                             </div>
+                        </div>
 
-                            <hr>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Celular:</strong><br>' .
-                (!empty($celular) ? implode('<br>', $celular) : '<span class="text-muted">—</span>') . '</div>
-                                <div class="col-md-6"><strong>Fixo:</strong><br>' .
-                (!empty($fixo) ? implode('<br>', $fixo) : '<span class="text-muted">—</span>') . '</div>
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-briefcase me-1"></i> Identificação</span>
                             </div>
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card">
+                                    <span class="sgha-detail-label"><i class="bi bi-building"></i> Razão Social</span>
+                                    <span class="sgha-detail-value">' . $razaoEsc . '</span>
+                                </div>
+                                <div class="sgha-detail-card">
+                                    <span class="sgha-detail-label"><i class="bi bi-card-text"></i> CNPJ</span>
+                                    <span class="sgha-detail-value">' . $cnpjFmt . '</span>
+                                </div>
+                                <div class="sgha-detail-card">
+                                    <span class="sgha-detail-label"><i class="bi bi-envelope"></i> E-mail</span>
+                                    <span class="sgha-detail-value">' . ($emailEsc !== '' ? '<a href="mailto:' . $emailEsc . '" class="text-decoration-none">' . $emailEsc . '</a>' : '<span class="text-muted fw-normal">Não informado</span>') . '</span>
+                                </div>
+                            </div>
+                        </div>
 
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-telephone-forward me-1"></i> Contatos</span>
+                            </div>
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card">
+                                    <span class="sgha-detail-label"><i class="bi bi-phone"></i> Celular</span>
+                                    <div class="sgha-detail-value">' . $chipsCel . '</div>
+                                </div>
+                                <div class="sgha-detail-card">
+                                    <span class="sgha-detail-label"><i class="bi bi-telephone"></i> Fixo</span>
+                                    <div class="sgha-detail-value">' . $chipsFixo . '</div>
+                                </div>
+                            </div>
                         </div>
                     </div>
 
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>
                     </div>
 
                 </div>
             </div>
         </div>';
         }
-    }
-    // select com dados da classe Fornecedor
-    public function selectFornecedores($id_fornecedor = null)
-    {
-        $objUsuario = new Fornecedor();
-        // Invocar o método da classe Usuario para consultar os perfis de usuário
-        $fornecedor = $objUsuario->consultarFornecedor(null);
-        print '<label for="fornecedor" class="form-label">Fornecedor do Produto:</label>';
-        print '<select name="id_fornecedor" class="form-select" aria-label="Default select example">';
-        print '<option selected value="">Selecione o Fornecedor </option>';
-        foreach ($fornecedor as $key => $valor) {
-            if ($valor->id_fornecedor == $id_fornecedor) {
-                print '<option selected value="' . $valor->id_fornecedor . '">' . $valor->razao_social . '</option>';
-            } else {
-                print '<option value="' . $valor->id_fornecedor . '">' . $valor->razao_social . '</option>';
-            }
-        }
-        print '</select>';
-    }
-    public function selectFornecedoresCadastro($id_fornecedor = null)
-    {
-        $objUsuario = new Fornecedor();
-        // Invocar o método da classe Usuario para consultar os perfis de usuário
-        $fornecedor = $objUsuario->consultarFornecedor(null);
-        print '<label for="fornecedor" class="form-label">Fornecedor do Produto:</label>';
-        print '<select name="id_fornecedor" class="form-select" aria-label="Default select example" required>';
-        print '<option selected value="">Selecione o Fornecedor </option>';
-        foreach ($fornecedor as $key => $valor) {
-            if ($valor->id_fornecedor == $id_fornecedor) {
-                print '<option selected value="' . $valor->id_fornecedor . '">' . $valor->razao_social . '</option>';
-            } else {
-                print '<option value="' . $valor->id_fornecedor . '">' . $valor->razao_social . '</option>';
-            }
-        }
-        print '</select>';
     }
     // metodo de buscar fornecedor dinamicamente
     public function buscarFornecedor($fornecedor)
@@ -2340,16 +3147,19 @@ class Controller
 
         if (!empty($fornecedores)) {
             foreach ($fornecedores as $valor) {
-                $id_fornecedor = $valor['id_fornecedor'];
-                $razao_social = htmlspecialchars($valor['razao_social']);
-                print "<span class='list-group-item list-group-item-action fornecedor-item'
-                data-id='{$id_fornecedor}'
-                data-nome='{$razao_social}'>
-                {$razao_social}
-            </span>";
+                $id_fornecedor = (int)$valor['id_fornecedor'];
+                $razao_social = htmlspecialchars($valor['razao_social'] ?? '', ENT_QUOTES, 'UTF-8');
+                $cnpj = htmlspecialchars($valor['cnpj_fornecedor'] ?? '', ENT_QUOTES, 'UTF-8');
+                $cnpjHtml = $cnpj !== '' ? "<span class='sgha-ac-badge'><i class='bi bi-building'></i>{$cnpj}</span>" : '';
+                print "<span class='list-group-item list-group-item-action fornecedor-item sgha-ac-item'
+                    data-id='{$id_fornecedor}'
+                    data-nome='{$razao_social}'
+                    data-cnpj='{$cnpj}'>
+                    <div class='sgha-ac-title'><span>{$razao_social}</span>{$cnpjHtml}</div>
+                </span>";
             }
         } else {
-            print "<span class='list-group-item text-danger'>Nenhum fornecedor encontrado</span>";
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum fornecedor encontrado</span>";
         }
     }
 
@@ -2362,13 +3172,13 @@ class Controller
         $objproduto = new Produto();
         $produto_cad = $objproduto->verificarProduto($nome_produto, $id_cor, $largura, $id_fornecedor, $id_tipo_produto);
 
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $menu = $this->menu();
 
         if ($produto_cad['existe']) {
             // Produto já existe
             $this->mostrarMensagemErro("Produto já cadastrado");
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         } else {
             $_SESSION['produto_cadastro'] = [
                 'nome_produto' => $nome_produto,
@@ -2380,11 +3190,11 @@ class Controller
                 'tipo_produto' => $produto_cad['nome_tipo'],
                 'id_tipo_produto' => $id_tipo_produto
             ];
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         }
     }
 
-    // Cadastrar Produto
+    // Cadastrar Produto (com dupla checagem antiduplicidade)
     public function cadastrar_Produto(
         $nome_produto,
         $id_tipo_produto,
@@ -2402,7 +3212,17 @@ class Controller
     ) {
         // instancia a classe
         $objproduto = new Produto();
-        // Invocar o método da classe Usuario para cadastrar produto
+
+        // Impede duplicação caso já exista outro produto com a mesma combinação identificadora
+        if ($objproduto->existeProdutoDuplicado($nome_produto, $id_cor, $largura, $id_fornecedor, $id_tipo_produto)) {
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
+            $menu = $this->menu();
+            include_once 'View/produto.php';
+            $this->mostrarMensagemErro("Já existe um produto cadastrado com o mesmo nome, tipo, cor, largura e fornecedor.");
+            return;
+        }
+
+        // Invocar o método da classe Produto para cadastrar produto
         if ($objproduto->cadastrarProduto(
             $nome_produto,
             $id_tipo_produto,
@@ -2418,47 +3238,46 @@ class Controller
             $id_fornecedor,
             $img_produto
         ) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
+            // Incluir a view do produto
+            include_once 'View/produto.php';
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Produto cadastrado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
+            // Incluir a view do produto
+            include_once 'View/produto.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao cadastrar Produto");
         }
     }
-    // consultar produto
+    // consultar produto (com limite inicial + botão Carregar mais)
     public function consultar_Produto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor)
     {
-        // instancia a classe
         $objproduto = new Produto();
-        // Invocar o método da classe produto para consultar o produto
-        if ($objproduto->consultarProduto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor) == true) {
-            session_start();
-            $produto = $objproduto->consultarProduto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor);
-            // Carregar o menu
+        $total = $objproduto->contarProdutos($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor);
+        $produto = $objproduto->consultarProduto($nome_produto, $id_tipo_produto, $id_cor, $id_fornecedor, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($produto)) {
+            $this->registrarPaginacao('produto', [
+                'nome_produto'    => $nome_produto,
+                'id_tipo_produto' => $id_tipo_produto,
+                'id_cor'          => $id_cor,
+                'id_fornecedor'   => $id_fornecedor,
+            ], count($produto), $total);
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         } else {
-            session_start();
-            // Carregar o menu
+            $this->limparConsultaAtiva('produto');
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
-            // Exibir mensagem de erro
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Produto não encontrado");
         }
     }
-    // alterar  produdo
+    // alterar produto (com bloqueio de duplicidade e soma automática de entrada de estoque)
     public function alterar_Produto(
         $nome_produto,
         $id_tipo_produto,
@@ -2473,11 +3292,20 @@ class Controller
         $ncm_produto,
         $id_fornecedor,
         $id_produto,
-        $img_produto
+        $img_produto,
+        $quantidade_adicionada = 0
     ) {
         // instancia a classe
         $objproduto = new Produto();
-        // Invocar o método da classe Usuario para cadastrar o perfil de usuário
+
+        // Garante que o produto não fique com as mesmas informações identificadoras de outro produto existente
+        if ($objproduto->existeProdutoDuplicado($nome_produto, $id_cor, $largura, $id_fornecedor, $id_tipo_produto, $id_produto)) {
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
+            $menu = $this->menu();
+            include_once 'View/produto.php';
+            $this->mostrarMensagemErro("Não é possível alterar: já existe outro produto cadastrado com o mesmo nome, tipo, cor, largura e fornecedor.");
+            return;
+        }
 
         if ($objproduto->alterarProduto(
             $nome_produto,
@@ -2495,19 +3323,25 @@ class Controller
             $id_produto,
             $img_produto
         ) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
-            // Exibir mensagem de sucesso
-            $this->mostrarMensagemSucesso("Produto alterado com sucesso");
+            // Incluir a view do produto
+            include_once 'View/produto.php';
+            // Exibir mensagem de sucesso informando a soma automática quando houver entrada de estoque
+            if ((float)$quantidade_adicionada > 0) {
+                $qtdFinalFmt = number_format((float)$quantidade, 2, ',', '.');
+                $qtdAddFmt   = number_format((float)$quantidade_adicionada, 2, ',', '.');
+                $this->mostrarMensagemSucesso("Produto alterado com sucesso! Estoque atualizado para {$qtdFinalFmt} m (+{$qtdAddFmt} m adicionados).");
+            } else {
+                $this->mostrarMensagemSucesso("Produto alterado com sucesso");
+            }
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/produto.php';
+            // Incluir a view do produto
+            include_once 'View/produto.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao alterar Produto");
         }
@@ -2519,49 +3353,154 @@ class Controller
         $objproduto = new Produto();
         // invocar o metodo de revisar se o produto esta em algum pedido
         if ($objproduto->produtoEmAlgumPedido($id_produto) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Produto não pode ser excluído, pois está vinculado a um pedido");
         } else {
             // Invocar o método da classe Usuario para excluir o perfil de usuário
             if ($objproduto->excluirProduto($id_produto) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Produto excluído com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/produto.php';
+                include_once 'View/produto.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao excluir Produto");
             }
         }
     }
+    /**
+     * Renderiza o painel interativo de análise de margens em tempo real e a calculadora rápida embutida
+     * nas modais de cadastro completo e alteração de produto.
+     */
+    private function renderizarPainelMargensECalculadora(string $contextoId, bool $ehAlteracao = false): void
+    {
+        $ctx = htmlspecialchars($contextoId, ENT_QUOTES, 'UTF-8');
+        print '                  <!-- Painel de Margens em Tempo Real + Calculadora Embutida -->';
+        print '                  <div class="col-12">';
+        print '                    <div class="sgha-margin-panel" data-sgha-margin-panel="' . $ctx . '">';
+        print '                      <div class="sgha-margin-header">';
+        print '                        <div class="d-flex align-items-center flex-wrap gap-2">';
+        print '                          <span class="sgha-margin-title"><i class="bi bi-graph-up-arrow text-primary me-1"></i>Margens do Produto em Tempo Real</span>';
+        print '                          <span class="badge rounded-pill bg-secondary bg-opacity-10 text-secondary sgha-margin-status" data-margin-status>Informe custo e venda</span>';
+        print '                        </div>';
+        print '                        <button type="button" class="btn btn-sm btn-outline-primary sgha-toggle-calc" data-calc-target="calc_box_' . $ctx . '" aria-expanded="false">';
+        print '                          <i class="bi bi-calculator me-1"></i>Calculadora';
+        print '                        </button>';
+        print '                      </div>';
+
+        // 4 indicadores calculados ao vivo (Lucro Unitário, Margem sobre Venda, Markup sobre Custo e Lucro Total Estimado)
+        print '                      <div class="row g-2 mt-1">';
+        print '                        <div class="col-6 col-md-3">';
+        print '                          <div class="sgha-margin-kpi">';
+        print '                            <span class="sgha-margin-kpi-label">Lucro Unitário</span>';
+        print '                            <strong class="sgha-margin-kpi-value" data-margin-lucro-unit>R$ 0,00</strong>';
+        print '                            <small class="sgha-margin-kpi-sub">Venda &minus; Custo</small>';
+        print '                          </div>';
+        print '                        </div>';
+        print '                        <div class="col-6 col-md-3">';
+        print '                          <div class="sgha-margin-kpi">';
+        print '                            <span class="sgha-margin-kpi-label">Margem de Lucro</span>';
+        print '                            <strong class="sgha-margin-kpi-value" data-margin-percent>0,00%</strong>';
+        print '                            <small class="sgha-margin-kpi-sub">Sobre o valor de venda</small>';
+        print '                          </div>';
+        print '                        </div>';
+        print '                        <div class="col-6 col-md-3">';
+        print '                          <div class="sgha-margin-kpi">';
+        print '                            <span class="sgha-margin-kpi-label">Markup</span>';
+        print '                            <strong class="sgha-margin-kpi-value" data-margin-markup>0,00%</strong>';
+        print '                            <small class="sgha-margin-kpi-sub">Sobre o custo de compra</small>';
+        print '                          </div>';
+        print '                        </div>';
+        print '                        <div class="col-6 col-md-3">';
+        print '                          <div class="sgha-margin-kpi">';
+        print '                            <span class="sgha-margin-kpi-label">Lucro Estimado</span>';
+        print '                            <strong class="sgha-margin-kpi-value" data-margin-lucro-total>R$ 0,00</strong>';
+        print '                            <small class="sgha-margin-kpi-sub" data-margin-qtd-ref>Estoque: 0,00 m</small>';
+        print '                          </div>';
+        print '                        </div>';
+        print '                      </div>';
+
+        // Calculadora rápida retrátil com aplicação direta nos campos do formulário
+        print '                      <div class="sgha-calc-panel d-none mt-3" id="calc_box_' . $ctx . '" data-sgha-calc>';
+        print '                        <div class="row g-3 align-items-stretch">';
+        print '                          <div class="col-md-7 col-lg-6">';
+        print '                            <div class="sgha-calc-screen">';
+        print '                              <div class="sgha-calc-expr" data-calc-expr>&nbsp;</div>';
+        print '                              <div class="sgha-calc-display" data-calc-display>0</div>';
+        print '                            </div>';
+        print '                            <div class="sgha-calc-grid">';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--fn" data-calc-key="C">C</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--fn" data-calc-key="BACK" title="Apagar"><i class="bi bi-backspace"></i></button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--fn" data-calc-key="%">%</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--op" data-calc-key="/">÷</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="7">7</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="8">8</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="9">9</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--op" data-calc-key="*">×</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="4">4</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="5">5</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="6">6</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--op" data-calc-key="-">&minus;</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="1">1</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="2">2</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key="3">3</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--op" data-calc-key="+">+</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--zero" data-calc-key="0">0</button>';
+        print '                              <button type="button" class="sgha-calc-key" data-calc-key=",">,</button>';
+        print '                              <button type="button" class="sgha-calc-key sgha-calc-key--eq" data-calc-key="=">=</button>';
+        print '                            </div>';
+        print '                          </div>';
+        print '                          <div class="col-md-5 col-lg-6 d-flex flex-column justify-content-between">';
+        print '                            <div>';
+        print '                              <p class="small fw-semibold text-dark mb-1"><i class="bi bi-arrow-up-right-square text-primary me-1"></i>Enviar resultado para o campo:</p>';
+        print '                              <p class="small text-muted mb-2">Calcule custos, somas de rolos ou preços sugeridos e aplique com 1 clique.</p>';
+        print '                              <div class="d-grid gap-2">';
+        print '                                <button type="button" class="btn btn-sm btn-outline-secondary text-start sgha-calc-apply" data-calc-apply="custo_compra"><i class="bi bi-tag me-1"></i>Aplicar em Custo de Compra</button>';
+        print '                                <button type="button" class="btn btn-sm btn-outline-primary text-start sgha-calc-apply" data-calc-apply="valor_venda"><i class="bi bi-cash-coin me-1"></i>Aplicar em Valor de Venda</button>';
+        print '                                <button type="button" class="btn btn-sm btn-outline-dark text-start sgha-calc-apply" data-calc-apply="quantidade"><i class="bi bi-boxes me-1"></i>Aplicar em Quantidade (m)</button>';
+        if ($ehAlteracao) {
+            print '                                <button type="button" class="btn btn-sm btn-outline-success text-start sgha-calc-apply" data-calc-apply="adicionar_quantidade"><i class="bi bi-plus-circle me-1"></i>Aplicar em Adicionar Quantidade</button>';
+        }
+        print '                              </div>';
+        print '                            </div>';
+        print '                            <div class="mt-3 pt-2 border-top small text-muted">';
+        print '                              <i class="bi bi-info-circle me-1"></i>Dica: use <strong>%</strong> para calcular acréscimos (ex.: <code>40 + 35 % =</code>).';
+        print '                            </div>';
+        print '                          </div>';
+        print '                        </div>';
+        print '                      </div>';
+        print '                    </div>';
+        print '                  </div>';
+    }
+
     // Modal de cadastro de produto
     public function modal_CadastroProduto()
     {
-        print '<div class="modal fade" id="modal_produto" tabindex="-1" aria-labelledby="modalProdutoLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="modal_produto" tabindex="-1" aria-labelledby="modalProdutoLabel" aria-hidden="true">';
         print '  <div class="modal-dialog modal-dialog-centered modal-xl">';
         print '    <div class="modal-content">';
 
         // Cabeçalho
-        print '      <div class="modal-header">';
-        print '        <h6 class="modal-title" id="modalProdutoLabel">Novo Produto</h6>';
-        print '        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      <div class="modal-header sgha-modal-header--primary">';
+        print '        <h5 class="modal-title" id="modalProdutoLabel"><i class="bi bi-box-seam-fill"></i> Novo Produto</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '      </div>';
 
         // Corpo
-        print '      <div class="modal-body" style="max-height: 90vh; overflow-y: auto;">';
+        print '      <div class="modal-body">';
         print '        <form action="index.php" method="POST" enctype="multipart/form-data" id="formulario_produto">';
         print '          <input type="hidden" name="origem" value="produto">';
 
@@ -2590,21 +3529,25 @@ class Controller
         // Tipo com botão +
         print '                  <div class="col-md-4">';
         print '                    <label for="tipo_produto" class="form-label">Tipo *</label>';
-        print '                    <div class="input-group">';
-        print '                      <span class="input-group-text"><i class="bi bi-search"></i></span>';
+        print '                    <div class="sgha-autocomplete-wrap">';
         print '                      <input type="hidden" id="id_tipo_hidden_cadastro" name="id_tipo_produto" value="' . $_SESSION['produto_cadastro']['id_tipo_produto'] . '" />';
-        print '                      <input type="text" class="form-control" id="tipo_produto" placeholder="Digite o tipo de produto" readonly autocomplete="off" required value="' . $_SESSION['produto_cadastro']['tipo_produto'] . '"/>';
-        print '                      <div id="resultado_busca_tipo" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto; z-index:1050;"></div>';
+        print '                      <div class="input-group">';
+        print '                        <span class="input-group-text"><i class="bi bi-search"></i></span>';
+        print '                        <input type="text" class="form-control" id="tipo_produto" placeholder="Digite o tipo de produto" readonly autocomplete="off" required value="' . $_SESSION['produto_cadastro']['tipo_produto'] . '"/>';
+        print '                      </div>';
+        print '                      <div id="resultado_busca_tipo" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
 
         // Cor com botão +
         print '                  <div class="col-md-4">';
         print '                    <label for="cor" class="form-label">Cor *</label>';
-        print '                    <div class="input-group">';
+        print '                    <div class="sgha-autocomplete-wrap">';
         print '                      <input type="hidden" id="id_cor_hidden_cadastro" name="id_cor" value="' . $_SESSION['produto_cadastro']['id_cor'] . '"/>';
-        print '                      <input type="text" class="form-control" id="cor_cadastro" placeholder="Digite a cor" autocomplete="off" required readonly value="' . $_SESSION['produto_cadastro']['cor'] . '"/>';
-        print '                      <div id="resultado_busca_cor_cadastro" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto; z-index:1050;"></div>';
+        print '                      <div class="input-group">';
+        print '                        <input type="text" class="form-control" id="cor_cadastro" placeholder="Digite a cor" autocomplete="off" required readonly value="' . $_SESSION['produto_cadastro']['cor'] . '"/>';
+        print '                      </div>';
+        print '                      <div id="resultado_busca_cor_cadastro" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
 
@@ -2652,6 +3595,9 @@ class Controller
         print '                    <input type="date" class="form-control" id="data_compra" name="data_compra" required autocomplete="off">';
         print '                  </div>';
 
+        // Painel de margens em tempo real + calculadora rápida embutida
+        $this->renderizarPainelMargensECalculadora('cadastro', false);
+
         // NCM e Fornecedor
         print '                  <div class="col-md-6">';
         print '                    <label for="ncm_produto" class="form-label">NCM *</label>';
@@ -2660,13 +3606,13 @@ class Controller
 
         print '                  <div class="col-md-6">';
         print '                    <label for="fornecedor" class="form-label">Fornecedor *</label>';
-        print '                    <div class="position-relative">';
+        print '                    <div class="sgha-autocomplete-wrap">';
+        print '                      <input type="hidden" id="id_fornecedor_hidden_cadastro" name="id_fornecedor" value="' . $_SESSION['produto_cadastro']['id_fornecedor'] . '"/>';
         print '                      <div class="input-group">';
         print '                        <span class="input-group-text"><i class="bi bi-search"></i></span>';
-        print '                        <input type="hidden" id="id_fornecedor_hidden_cadastro" name="id_fornecedor" value="' . $_SESSION['produto_cadastro']['id_fornecedor'] . '"/>';
         print '                        <input type="text" class="form-control" id="id_fornecedor_produto_cadastro" readonly placeholder="Digite o nome do fornecedor" autocomplete="off" value="' . $_SESSION['produto_cadastro']['fornecedor'] . '"/>';
         print '                      </div>';
-        print '                      <div id="resultado_busca_fornecedor_cadastro" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto;"></div>';
+        print '                      <div id="resultado_busca_fornecedor_cadastro" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
         print '                </div>'; // row g-3
@@ -2737,18 +3683,18 @@ class Controller
         $img_produto,
         $id_fornecedor,
     ) {
-        print '<div class="modal fade" id="alterar_produto' . $id_produto . '" tabindex="-1" aria-labelledby="alterarProdutoLabel' . $id_produto . '" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_produto' . $id_produto . '" tabindex="-1" aria-labelledby="alterarProdutoLabel' . $id_produto . '" aria-hidden="true">';
         print '  <div class="modal-dialog modal-dialog-centered modal-xl">';
         print '    <div class="modal-content">';
 
         // Cabeçalho
-        print '      <div class="modal-header">';
-        print '        <h6 class="modal-title" id="alterarProdutoLabel' . $id_produto . '">Alterar Produto</h6>';
-        print '        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '      <div class="modal-header sgha-modal-header--edit">';
+        print '        <h5 class="modal-title" id="alterarProdutoLabel' . $id_produto . '"><i class="bi bi-pencil-square"></i> Alterar Produto</h5>';
+        print '        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '      </div>';
 
         // Corpo
-        print '      <div class="modal-body" style="max-height: 90vh; overflow-y: auto;">';
+        print '      <div class="modal-body">';
         print '        <form action="index.php" method="POST" enctype="multipart/form-data" id="formulario_alterar_produto' . $id_produto . '">';
         print '          <input type="hidden" name="origem" value="produto">';
         print '          <input type="hidden" name="id_produto" value="' . $id_produto . '">';
@@ -2780,27 +3726,40 @@ class Controller
         // Tipo com busca
         print '                  <div class="col-md-4">';
         print '                    <label for="tipo_produto' . $id_produto . '" class="form-label">Tipo *</label>';
-        print '                    <div class="input-group">';
+        print '                    <div class="sgha-autocomplete-wrap">';
         print '                      <input type="hidden" id="id_tipo_hidden' . $id_produto . '" name="id_tipo_produto"  value="' . $id_tipo_produto . '"/>';
-        print '                      <input type="text" class="form-control" id="tipo_produto' . $id_produto . '" readonly placeholder="Digite o tipo de produto" autocomplete="off" required value="' . $tipo_produto . '"/> ';
-        print '                      <div id="resultado_busca_tipo' . $id_produto . '" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto; z-index:1050;"></div>';
+        print '                      <div class="input-group">';
+        print '                        <input type="text" class="form-control" id="tipo_produto' . $id_produto . '" readonly placeholder="Digite o tipo de produto" autocomplete="off" required value="' . $tipo_produto . '"/> ';
+        print '                      </div>';
+        print '                      <div id="resultado_busca_tipo' . $id_produto . '" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
 
         // Cor com busca
         print '                  <div class="col-md-4">';
         print '                    <label for="cor' . $id_produto . '" class="form-label">Cor *</label>';
-        print '                    <div class="input-group">';
+        print '                    <div class="sgha-autocomplete-wrap">';
         print '                      <input type="hidden" id="id_cor_hidden' . $id_produto . '" name="id_cor" value="' . $id_cor . '"/>';
-        print '                      <input type="text" class="form-control" id="cor' . $id_produto . '" placeholder="Digite a cor" autocomplete="off" required value="' . $cor . '" readonly />';
-        print '                      <div id="resultado_busca_cor' . $id_produto . '" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto; z-index:1050;"></div>';
+        print '                      <div class="input-group">';
+        print '                        <input type="text" class="form-control" id="cor' . $id_produto . '" placeholder="Digite a cor" autocomplete="off" required value="' . $cor . '" readonly />';
+        print '                      </div>';
+        print '                      <div id="resultado_busca_cor' . $id_produto . '" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
 
-        // Quantidade
+        // Quantidade atual + campo de entrada para soma automática de estoque
         print '                  <div class="col-md-4">';
-        print '                    <label for="quantidade' . $id_produto . '" class="form-label">Qtd. (m) *</label>';
+        print '                    <label for="quantidade' . $id_produto . '" class="form-label">Qtd. Atual (m) *</label>';
         print '                    <input type="text" class="form-control quantidade" id="quantidade' . $id_produto . '" name="quantidade" required placeholder="0,00" autocomplete="off" value="' . $quantidade . '">';
+        print '                  </div>';
+
+        print '                  <div class="col-md-4">';
+        print '                    <label for="adicionar_quantidade' . $id_produto . '" class="form-label text-success">Adicionar Qtd. (Entrada)</label>';
+        print '                    <div class="input-group">';
+        print '                      <span class="input-group-text bg-success bg-opacity-10 text-success fw-bold">+</span>';
+        print '                      <input type="text" class="form-control adicionar-quantidade" id="adicionar_quantidade' . $id_produto . '" name="adicionar_quantidade" placeholder="Ex: 25,50" autocomplete="off">';
+        print '                    </div>';
+        print '                    <div class="form-text small text-muted sgha-preview-estoque" data-preview-estoque>Digite o que chegou para somar automaticamente ao estoque.</div>';
         print '                  </div>';
 
         // Quantidade mínima, Largura, Composição
@@ -2841,6 +3800,9 @@ class Controller
         print '                    <input type="date" class="form-control" id="data_compra' . $id_produto . '" name="data_compra"  readonly required autocomplete="off" value="' . date("Y-m-d", strtotime($data_compra)) . '">';
         print '                  </div>';
 
+        // Painel de margens em tempo real + calculadora rápida embutida
+        $this->renderizarPainelMargensECalculadora('alterar_' . $id_produto, true);
+
         // NCM e Fornecedor
         print '                  <div class="col-md-6">';
         print '                    <label for="ncm_produto' . $id_produto . '" class="form-label">NCM *</label>';
@@ -2849,13 +3811,13 @@ class Controller
 
         print '                  <div class="col-md-6">';
         print '                    <label for="fornecedor' . $id_produto . '" class="form-label">Fornecedor *</label>';
-        print '                    <div class="position-relative">';
+        print '                    <div class="sgha-autocomplete-wrap">';
+        print '                      <input type="hidden" id="id_fornecedor_hidden' . $id_produto . '" name="id_fornecedor" value="' . $id_fornecedor . '"/>';
         print '                      <div class="input-group">';
         print '                        <span class="input-group-text"><i class="bi bi-search"></i></span>';
-        print '                        <input type="hidden" id="id_fornecedor_hidden' . $id_produto . '" name="id_fornecedor" value="' . $id_fornecedor . '"/>';
         print '                        <input type="text" class="form-control" id="id_fornecedor_produto' . $id_produto . '"  readonly placeholder="Digite o nome do fornecedor" autocomplete="off" value="' . $fornecedor . '"/>';
         print '                      </div>';
-        print '                      <div id="resultado_busca_fornecedor' . $id_produto . '" class="list-group position-absolute top-100 start-0 w-100 shadow" style="max-height:200px; overflow-y:auto;"></div>';
+        print '                      <div id="resultado_busca_fornecedor' . $id_produto . '" class="list-group sgha-autocomplete-list"></div>';
         print '                    </div>';
         print '                  </div>';
 
@@ -2909,27 +3871,15 @@ class Controller
     // modal de excluir produto
     public function modalExcluirProduto($id_produto, $nome_produto)
     {
-        print '<div class="modal fade" id="excluir_produto' . $id_produto . '" tabindex="-1" aria-labelledby="excluirProdutoLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirProdutoLabel">Excluir Produto</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print '<p>Tem certeza que deseja excluir o Produto <strong>' . $nome_produto . '</strong>?</p>';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_produto" value="' . $id_produto . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_produto" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $nomeSeguro = htmlspecialchars($nome_produto, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_produto' . $id_produto,
+            'excluirProdutoLabel' . $id_produto,
+            'Excluir Produto',
+            'Tem certeza que deseja excluir o produto <strong>' . $nomeSeguro . '</strong>?',
+            ['id_produto' => $id_produto],
+            'excluir_produto'
+        );
     }
     // Tabela de consulta de produto
     public function tabelaConsultarProduto($produto)
@@ -2952,7 +3902,7 @@ class Controller
         }
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_produto">';
 
         foreach ($produto as $valor) {
             print '<tr>';
@@ -2978,16 +3928,12 @@ class Controller
             if ($this->temPermissao(['Administrador', 'Administrador Master'])) {
                 print '<td>';
                 print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-                // Detalhes sempre visível
-
-                // Apenas admin pode alterar/excluir
-
-                print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_produto' . $valor->id_produto . '"><i class="bi bi-eye"></i></button>';
-                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_produto' . $valor->id_produto . '"><i class="bi bi-pencil-square"></i></button>';
-                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_produto' . $valor->id_produto . '"><i class="bi bi-trash"></i></button>';
+                print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_produto' . $valor->id_produto . '" title="Detalhes do Produto"><i class="bi bi-eye"></i></button>';
+                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_produto' . $valor->id_produto . '" title="Alterar Produto"><i class="bi bi-pencil-square"></i></button>';
+                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_produto' . $valor->id_produto . '" title="Excluir Produto"><i class="bi bi-trash"></i></button>';
+                print '</div>';
+                print '</td>';
             }
-            print '</div>';
-            print '</td>';
 
             print '</tr>';
         }
@@ -2995,105 +3941,124 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('produto', 'tbody_consulta_produto');
     }
-    // Modal de detalhes de produto
+    // Modal de detalhes de produto (layout com destaque visual + especificações + dados comerciais)
     public function modalDetalhesProduto($produto)
     {
         if (empty($produto)) return;
 
         foreach ($produto as $valor) {
+            $idProd = (int)$valor->id_produto;
+            $nomeEsc = htmlspecialchars($valor->nome_produto ?? '', ENT_QUOTES, 'UTF-8');
+            $tipoEsc = htmlspecialchars($valor->tipo_produto ?? '', ENT_QUOTES, 'UTF-8');
+            $corEsc  = htmlspecialchars($valor->cor ?? '', ENT_QUOTES, 'UTF-8');
+            $compEsc = htmlspecialchars($valor->composicao ?? '', ENT_QUOTES, 'UTF-8');
+            $qtdAtual = (float)($valor->quantidade ?? 0);
+            $qtdMin   = (float)($valor->quantidade_minima ?? 0);
+            $estoqueBaixo = $qtdAtual <= $qtdMin;
+            $badgeEstoque = $estoqueBaixo
+                ? '<span class="badge bg-warning text-dark"><i class="bi bi-exclamation-triangle me-1"></i>Estoque Baixo</span>'
+                : '<span class="badge bg-success"><i class="bi bi-check-circle me-1"></i>Estoque Regular</span>';
+
             print '
-            <div class="modal fade" id="detalhes_produto' . $valor->id_produto . '" tabindex="-1" aria-labelledby="detalhesProdutoLabel' . $valor->id_produto . '" aria-hidden="true">
-                <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal fade sgha-modal" id="detalhes_produto' . $idProd . '" tabindex="-1" aria-labelledby="detalhesProdutoLabel' . $idProd . '" aria-hidden="true">
+                <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
                     <div class="modal-content">
                         <!-- Cabeçalho -->
-                        <div class="modal-header bg-info text-white">
-                            <h5 class="modal-title" id="detalhesProdutoLabel' . $valor->id_produto . '">Detalhes do Produto</h5>
-                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                        <div class="modal-header sgha-modal-header--info">
+                            <h5 class="modal-title" id="detalhesProdutoLabel' . $idProd . '"><i class="bi bi-box-seam"></i> Detalhes do Produto</h5>
+                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
                         </div>
 
                         <!-- Corpo -->
                         <div class="modal-body">
-                            <div class="container">
-
-                                <!-- Imagem -->
-                                <div class="row mb-3">
-                                    <div class="col-12 d-flex justify-content-center">';
+                            <div class="row g-3 align-items-stretch mb-3">
+                                <div class="col-md-5">
+                                    <div class="sgha-product-img-frame">';
             if (!empty($valor->img_produto) && file_exists($valor->img_produto)) {
                 print '
-                                <img src="' . $valor->img_produto . '"
-                                alt="Imagem do Produto"
-                                class="img-fluid rounded shadow-sm border"
-                                style="max-height:300px; object-fit:contain;">';
+                                        <img src="' . htmlspecialchars($valor->img_produto, ENT_QUOTES, 'UTF-8') . '"
+                                             alt="Imagem de ' . $nomeEsc . '">';
             } else {
                 print '
-                                <span class="text-muted fst-italic">Sem imagem disponível</span>';
+                                        <div class="text-center text-muted py-4">
+                                            <i class="bi bi-image fs-1 opacity-50 d-block mb-1"></i>
+                                            <small>Sem imagem cadastrada</small>
+                                        </div>';
             }
             print '
                                     </div>
+                                </div>
+                                <div class="col-md-7 d-flex flex-column justify-content-between">
+                                    <div class="sgha-detail-hero mb-0 h-100 flex-column align-items-start justify-content-between">
+                                        <div class="w-100">
+                                            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mb-2">
+                                                <span class="sgha-ac-badge sgha-ac-badge--accent"><i class="bi bi-tags"></i>' . $tipoEsc . '</span>
+                                                ' . $badgeEstoque . '
+                                            </div>
+                                            <h5 class="sgha-detail-hero-title fs-5 mb-1">' . $nomeEsc . '</h5>
+                                            <div class="sgha-detail-hero-sub"><i class="bi bi-palette me-1"></i>Cor: <strong>' . $corEsc . '</strong> &middot; Largura: <strong>' . number_format((float)$valor->largura, 2, ',', '.') . ' m</strong></div>
+                                        </div>
+                                        <div class="w-100 pt-3 mt-3 border-top d-flex align-items-end justify-content-between flex-wrap gap-2">
+                                            <div>
+                                                <span class="sgha-detail-kpi-label">Preço de Venda</span>
+                                                <span class="sgha-detail-kpi-value fs-4">R$ ' . number_format((float)$valor->valor_venda, 2, ',', '.') . '</span>
+                                            </div>
+                                            <div class="text-end">
+                                                <span class="sgha-detail-kpi-label">Disponível</span>
+                                                <span class="fw-bold fs-6 ' . ($estoqueBaixo ? 'text-danger' : 'text-dark') . '">' . number_format($qtdAtual, 2, ',', '.') . ' m</span>
+                                            </div>
+                                        </div>
                                     </div>
-                                    <!-- Dados principais -->
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>Produto:</strong> ' . htmlspecialchars($valor->nome_produto) . '</div>
-                                        <div class="col-md-6"><strong>Tipo:</strong> ' . htmlspecialchars($valor->tipo_produto) . '</div>
-                                    </div>
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>Cor:</strong> ' . htmlspecialchars($valor->cor) . '</div>
-                                        <div class="col-md-6"><strong>Largura:</strong> ' . $valor->largura . ' m</div>
-                                    </div>
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>Quantidade:</strong> ' . $valor->quantidade . ' m</div>
-                                        <div class="col-md-6"><strong>Qtd. Mínima:</strong> ' . $valor->quantidade_minima . ' m</div>
-                                    </div>
-                                    <div class="row mb-2">
-                                        <div class="col-md-12"><strong>Composição:</strong> ' . htmlspecialchars($valor->composicao) . '</div>
-                                    </div>
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>Valor Venda:</strong> R$ ' . number_format($valor->valor_venda, 2, ',', '.') . '</div>
-                                    </div> ';
+                                </div>
+                            </div>
+
+                            <!-- Especificações técnicas e estoque -->
+                            <div class="sgha-detail-section">
+                                <div class="sgha-detail-section-title">
+                                    <span><i class="bi bi-sliders me-1"></i> Especificações e Estoque</span>
+                                </div>
+                                <div class="sgha-detail-grid">
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-rulers"></i> Largura</span><span class="sgha-detail-value">' . number_format((float)$valor->largura, 2, ',', '.') . ' m</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-layers"></i> Composição</span><span class="sgha-detail-value">' . ($compEsc !== '' ? $compEsc : '<span class="text-muted fw-normal">—</span>') . '</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-box2"></i> Estoque Atual</span><span class="sgha-detail-value ' . ($estoqueBaixo ? 'text-danger' : '') . '">' . number_format($qtdAtual, 2, ',', '.') . ' m</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-shield-exclamation"></i> Estoque Mínimo</span><span class="sgha-detail-value">' . number_format($qtdMin, 2, ',', '.') . ' m</span></div>
+                                </div>
+                            </div>';
 
             // Campos restritos ao administrador
             if ($this->temPermissao(['Administrador', 'Administrador Master'])) {
+                $custo = (float)($valor->custo_compra ?? 0);
+                $venda = (float)($valor->valor_venda ?? 0);
+                $margemPct = $venda > 0 ? (($venda - $custo) / $venda) * 100 : 0;
+                $dataCompraFmt = !empty($valor->data_compra) ? date("d/m/Y", strtotime($valor->data_compra)) : '—';
+
                 print '
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>Custo Compra:</strong> R$ ' . number_format($valor->custo_compra, 2, ',', '.') . '</div>
-                                        <div class="col-md-6"><strong>Data Compra:</strong> ' . date("d/m/Y", strtotime($valor->data_compra)) . '</div>
-                                    </div>
-                                    <div class="row mb-2">
-                                        <div class="col-md-6"><strong>NCM:</strong> ' . htmlspecialchars($valor->ncm_produto) . '</div>
-                                        <div class="col-md-6"><strong>Fornecedor:</strong> ' . htmlspecialchars($valor->fornecedor) . '</div>
-                                    </div>';
+                            <div class="sgha-detail-section">
+                                <div class="sgha-detail-section-title">
+                                    <span><i class="bi bi-lock me-1"></i> Dados Comerciais e Fornecedor</span>
+                                    <span class="badge bg-secondary bg-opacity-10 text-secondary border">Acesso Administrativo</span>
+                                </div>
+                                <div class="sgha-detail-grid">
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-cash-stack"></i> Custo de Compra</span><span class="sgha-detail-value">R$ ' . number_format($custo, 2, ',', '.') . '</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-graph-up"></i> Margem Bruta</span><span class="sgha-detail-value ' . ($margemPct < 15 ? 'text-warning' : 'text-success') . '">' . number_format($margemPct, 1, ',', '.') . '%</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-calendar-event"></i> Data da Compra</span><span class="sgha-detail-value">' . $dataCompraFmt . '</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-upc"></i> NCM</span><span class="sgha-detail-value">' . htmlspecialchars($valor->ncm_produto ?? '—', ENT_QUOTES, 'UTF-8') . '</span></div>
+                                    <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-truck"></i> Fornecedor</span><span class="sgha-detail-value">' . htmlspecialchars($valor->fornecedor ?? '—', ENT_QUOTES, 'UTF-8') . '</span></div>
+                                </div>
+                            </div>';
             }
             print '
-                    </div>
                         </div>
                         <!-- Rodapé -->
                         <div class="modal-footer">
-                            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>
+                            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>
                         </div>
                     </div>
                 </div>
             </div>';
         }
-    }
-    // select de produtos
-    public function selectProdutos($id_produto = null)
-    {
-        // instancia a classe
-        $objProduto = new Produto();
-        // Invocar o método da classe produto para consultar os produtos
-        $produtos = $objProduto->consultarProduto(null, null, null, null);
-        print '<label for="fornecedor" class="form-label">Produto:</label>';
-        print '<select name="id_produto" class="form-select" aria-label="Default select example">';
-        print '<option selected value="">Selecione o Produto</option>';
-        foreach ($produtos as $key => $valor) {
-            if ($valor->id_produto == $id_produto) {
-                print '<option selected value="' . $valor->id_produto . '">' . $valor->nome_produto . '</option>';
-            } else {
-                print '<option value="' . $valor->id_produto . '">' . $valor->nome_produto . '</option>';
-            }
-        }
-        print '</select>';
     }
     // Função ajax da cor do produto
     public function buscarCorProduto($cor_produto)
@@ -3101,13 +4066,16 @@ class Controller
         $objCor = new Cor();
         $cores = $objCor->consultarCor($cor_produto);
         if (!empty($cores)) {
+            $cores = array_slice($cores, 0, 25);
             foreach ($cores as $valor) {
-                $id_cor = $valor->id_cor;
-                $nome_cor = $valor->nome_cor;
-                print "<span class='list-group-item list-group-item-action cor-item'data-id='$id_cor' data-nome='$nome_cor'>$nome_cor</span>";
+                $id_cor = (int)$valor->id_cor;
+                $nome_cor = htmlspecialchars($valor->nome_cor ?? '', ENT_QUOTES, 'UTF-8');
+                print "<span class='list-group-item list-group-item-action cor-item sgha-ac-item' data-id='{$id_cor}' data-nome='{$nome_cor}'>
+                    <div class='sgha-ac-title'><span><i class='bi bi-palette text-primary me-1'></i>{$nome_cor}</span></div>
+                </span>";
             }
         } else {
-            print "<span class='list-group-item text-danger'>Nenhuma cor encontrada</span>";
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhuma cor encontrada</span>";
         }
     }
     //  funcao ajax do tipo de tecido
@@ -3116,13 +4084,16 @@ class Controller
         $objTipo = new TipoProduto();
         $tipo = $objTipo->consultarTipo($tipo_produto);
         if (!empty($tipo)) {
+            $tipo = array_slice($tipo, 0, 25);
             foreach ($tipo as $valor) {
-                $id_tipo = $valor->id_tipo_produto;
-                $tipo = $valor->nome_tipo;
-                print "<span class='list-group-item list-group-item-action tipo-item' data-id='$id_tipo' data-nome='$tipo'>$tipo</span>";
+                $id_tipo = (int)$valor->id_tipo_produto;
+                $nome_tipo = htmlspecialchars($valor->nome_tipo ?? '', ENT_QUOTES, 'UTF-8');
+                print "<span class='list-group-item list-group-item-action tipo-item sgha-ac-item' data-id='{$id_tipo}' data-nome='{$nome_tipo}'>
+                    <div class='sgha-ac-title'><span><i class='bi bi-tags text-primary me-1'></i>{$nome_tipo}</span></div>
+                </span>";
             }
         } else {
-            print "<span class='list-group-item text-danger'>Nenhum tipo encontrado</span>";
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum tipo encontrado</span>";
         }
     }
 
@@ -3144,9 +4115,9 @@ class Controller
             }
 
             // Se for uma requisição normal, exibe a página com a mensagem de erro
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Cor já cadastrada");
             exit();
         }
@@ -3165,9 +4136,9 @@ class Controller
             exit; // Para a execução aqui
         } else {
             // Se for uma requisição normal, exibe a página com a mensagem apropriada
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             if ($cadastrouComSucesso) {
                 $this->mostrarMensagemSucesso("Cor cadastrada com sucesso");
             } else {
@@ -3175,21 +4146,21 @@ class Controller
             }
         }
     }
-    // Funcao de consultara cor do produto
+    // Funcao de consultara cor do produto (com limite inicial + botão Carregar mais)
     public function consultar_CorProduto($nome_cor = null)
     {
         $objCor = new Cor();
-        // Invoca o método de consulta
-        if ($objCor->consultarCor($nome_cor) == true) {
-            session_start();
-            $cores = $objCor->consultarCor($nome_cor);
+        $total = $objCor->contarCores($nome_cor);
+        $cores = $objCor->consultarCor($nome_cor, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($cores)) {
+            $this->registrarPaginacao('cor', ['nome_cor' => $nome_cor], count($cores), $total);
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         } else {
-            session_start();
+            $this->limparConsultaAtiva('produto');
             $menu = $this->menu();
-            include_once 'view/produto.php';
-            $this->mostrarMensagemErro("Erro ao consultar Cores");
+            include_once 'View/produto.php';
+            $this->mostrarMensagemErro("Nenhuma cor encontrada");
         }
     }
     //funcao de alatarar cor
@@ -3198,21 +4169,21 @@ class Controller
         $objCor = new Cor();
         // Invoca o método de alteração
         if ($objCor->alterarCor($id_cor, $nome_cor) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';;
+            include_once 'View/produto.php';;
             $this->mostrarMensagemSucesso("Cor alterada com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Erro ao alterar Cor");
         }
     }
     // funcao de excluir cor
     public function excluir_CorProduto($id_cor)
     {
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $objCor = new Cor();
 
         // Recebe o retorno estruturado da função
@@ -3220,7 +4191,7 @@ class Controller
 
         // Carrega menu e view
         $menu = $this->menu();
-        include_once 'view/produto.php';
+        include_once 'View/produto.php';
 
         // Exibe mensagem de acordo com o resultado
         if ($resultado['sucesso']) {
@@ -3242,15 +4213,15 @@ class Controller
         print '<th scope="col">Ações</th>';
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_cor">';
 
         foreach ($cores as $valor) {
             print '<tr>';
             print '<td>' . htmlspecialchars($valor->nome_cor, ENT_QUOTES, 'UTF-8') . '</td>';
             print '<td>';
             print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_cor' . $valor->id_cor . '"><i class="bi bi-pencil-square"></i></button>';
-            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_cor' . $valor->id_cor . '"><i class="bi bi-trash"></i></button>';
+            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_cor' . $valor->id_cor . '" title="Alterar Cor"><i class="bi bi-pencil-square"></i></button>';
+            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_cor' . $valor->id_cor . '" title="Excluir Cor"><i class="bi bi-trash"></i></button>';
             print '</div>';
             print '</td>';
             print '</tr>';
@@ -3258,18 +4229,19 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('cor', 'tbody_consulta_cor');
     }
     // modal de alatar cor
     public function modalAlterarCor($id_cor, $nome_cor)
     {
-        print '<div class="modal fade" id="alterar_cor' . $id_cor . '" tabindex="-1" aria-labelledby="alterarCorLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_cor' . $id_cor . '" tabindex="-1" aria-labelledby="alterarCorLabel' . $id_cor . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-default modal-dialog-centered">';
         print '<div class="modal-content">';
 
         // Cabeçalho
-        print '<div class="modal-header">';
-        print '<h6 class="modal-title" id="modalCorAlterarLabel">Alterar Cor</h6>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<div class="modal-header sgha-modal-header--edit">';
+        print '<h5 class="modal-title" id="alterarCorLabel' . $id_cor . '"><i class="bi bi-palette-fill"></i> Alterar Cor</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo
@@ -3322,26 +4294,15 @@ class Controller
     //  modal de de excluir cor
     public function modalExcluirCor($id_cor, $nome_cor)
     {
-        print '<div class="modal fade" id="excluir_cor' . $id_cor . '" tabindex="-1" aria-labelledby="excluirCorLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirCorLabel">Excluir Cor</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir a cor <strong>' . htmlspecialchars($nome_cor, ENT_QUOTES, 'UTF-8') . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_cor" value="' . $id_cor . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_cor_produto" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $corSegura = htmlspecialchars($nome_cor, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_cor' . $id_cor,
+            'excluirCorLabel' . $id_cor,
+            'Excluir Cor',
+            'Tem certeza que deseja excluir a cor <strong>' . $corSegura . '</strong>?',
+            ['id_cor' => $id_cor],
+            'excluir_cor_produto'
+        );
     }
 
 
@@ -3362,9 +4323,9 @@ class Controller
             }
 
             // Se for uma requisição normal, exibe a página com a mensagem de erro
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Tipo de produto já cadastrado");
             exit();
         }
@@ -3383,9 +4344,9 @@ class Controller
             exit; // Para a execução aqui
         } else {
             // Se for uma requisição normal, exibe a página com a mensagem apropriada
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             if ($cadastrouComSucesso) {
                 $this->mostrarMensagemSucesso("Tipo de produto cadastrado com sucesso");
             } else {
@@ -3393,21 +4354,21 @@ class Controller
             }
         }
     }
-    // Função de consultar tipo de produto
+    // Função de consultar tipo de produto (com limite inicial + botão Carregar mais)
     public function consultar_TipoProduto($nome_tipo = null)
     {
         $objTipoProduto = new TipoProduto();
-
-        if ($objTipoProduto->consultarTipo($nome_tipo) == true) {
-            session_start();
-            $tiposProduto = $objTipoProduto->consultarTipo($nome_tipo);
+        $total = $objTipoProduto->contarTipos($nome_tipo);
+        $tiposProduto = $objTipoProduto->consultarTipo($nome_tipo, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($tiposProduto)) {
+            $this->registrarPaginacao('tipo_produto', ['nome_tipo' => $nome_tipo], count($tiposProduto), $total);
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
         } else {
-            session_start();
+            $this->limparConsultaAtiva('produto');
             $menu = $this->menu();
-            include_once 'view/produto.php';
-            $this->mostrarMensagemErro("Erro ao consultar Tipos de Produto");
+            include_once 'View/produto.php';
+            $this->mostrarMensagemErro("Nenhum tipo de produto encontrado");
         }
     }
     // Função de alterar tipo de produto
@@ -3416,21 +4377,21 @@ class Controller
         $objTipoProduto = new TipoProduto();
 
         if ($objTipoProduto->alterarTipo($id_tipo_produto, $nome_tipo) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemSucesso("Tipo de produto alterado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             $menu = $this->menu();
-            include_once 'view/produto.php';
+            include_once 'View/produto.php';
             $this->mostrarMensagemErro("Erro ao alterar Tipo de Produto");
         }
     }
     // Função de excluir tipo de produto
     public function excluir_TipoProduto($id_tipo_produto)
     {
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $objTipoProduto = new TipoProduto();
 
         // Recebe o retorno estruturado da função
@@ -3438,7 +4399,7 @@ class Controller
 
         // Carrega menu e view
         $menu = $this->menu();
-        include_once 'view/produto.php';
+        include_once 'View/produto.php';
 
         // Exibe mensagem de acordo com o resultado
         if ($resultado['sucesso']) {
@@ -3461,15 +4422,15 @@ class Controller
         print '<th scope="col">Ações</th>';
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_tipo_produto">';
 
         foreach ($tiposProduto as $valor) {
             print '<tr>';
             print '<td>' . htmlspecialchars($valor->nome_tipo, ENT_QUOTES, 'UTF-8') . '</td>';
             print '<td>';
             print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_tipo_produto' . $valor->id_tipo_produto . '"><i class="bi bi-pencil-square"></i></button>';
-            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_tipo_produto' . $valor->id_tipo_produto . '"><i class="bi bi-trash"></i></button>';
+            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_tipo_produto' . $valor->id_tipo_produto . '" title="Alterar Tipo"><i class="bi bi-pencil-square"></i></button>';
+            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_tipo_produto' . $valor->id_tipo_produto . '" title="Excluir Tipo"><i class="bi bi-trash"></i></button>';
             print '</div>';
             print '</td>';
             print '</tr>';
@@ -3477,18 +4438,19 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('tipo_produto', 'tbody_consulta_tipo_produto');
     }
     // Modal de alterar tipo de produto
     public function modalAlterarTipoProduto($id_tipo_produto, $nome_tipo)
     {
-        print '<div class="modal fade" id="alterar_tipo_produto' . $id_tipo_produto . '" tabindex="-1" aria-labelledby="alterarTipoProdutoLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-lg modal-dialog-centered">';
+        print '<div class="modal fade sgha-modal" id="alterar_tipo_produto' . $id_tipo_produto . '" tabindex="-1" aria-labelledby="alterarTipoProdutoLabel' . $id_tipo_produto . '" aria-hidden="true">';
+        print '<div class="modal-dialog modal-default modal-dialog-centered">';
         print '<div class="modal-content">';
 
         // Cabeçalho
-        print '<div class="modal-header">';
-        print '<h6 class="modal-title" id="modalTipoProdutoAlterarLabel">Alterar Tipo de Produto</h6>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<div class="modal-header sgha-modal-header--edit">';
+        print '<h5 class="modal-title" id="alterarTipoProdutoLabel' . $id_tipo_produto . '"><i class="bi bi-tags-fill"></i> Alterar Tipo de Produto</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo
@@ -3535,26 +4497,15 @@ class Controller
     // Modal de excluir tipo de produto
     public function modalExcluirTipoProduto($id_tipo_produto, $nome_tipo)
     {
-        print '<div class="modal fade" id="excluir_tipo_produto' . $id_tipo_produto . '" tabindex="-1" aria-labelledby="excluirTipoProdutoLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirTipoProdutoLabel">Excluir Tipo de Produto</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir o tipo <strong>' . htmlspecialchars($nome_tipo, ENT_QUOTES, 'UTF-8') . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_tipo_produto" value="' . $id_tipo_produto . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_tipo_produto" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $tipoSeguro = htmlspecialchars($nome_tipo, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_tipo_produto' . $id_tipo_produto,
+            'excluirTipoProdutoLabel' . $id_tipo_produto,
+            'Excluir Tipo de Produto',
+            'Tem certeza que deseja excluir o tipo <strong>' . $tipoSeguro . '</strong>?',
+            ['id_tipo_produto' => $id_tipo_produto],
+            'excluir_tipo_produto'
+        );
     }
 
     // CLIENTE
@@ -3562,45 +4513,35 @@ class Controller
     // verificar cliente
     public function consultarCliente_Cnpj($cnpj_cliente)
     {
-        // instancia a classe
         $objCliente = new Cliente();
-        // Verifica se o cliente existe
-        $objCliente->verificarCliente($cnpj_cliente);
-        // Se o cliente já estiver cadastrado, exibe mensagem de erro
-        if ($objCliente->verificarCliente($cnpj_cliente) == true) {
-            session_start();
+        if ($objCliente->verificarCliente($cnpj_cliente)) {
             $menu = $this->menu();
+            include_once 'View/cliente.php';
             $this->mostrarMensagemErro("Cliente já cadastrado");
-            include_once 'view/cliente.php';
         } else {
-            session_start();
-            // Armazena os dados do cliente na sessão
             $_SESSION['cnpj_cliente'] = $cnpj_cliente;
             $menu = $this->menu();
-            include_once 'view/cliente.php';
+            include_once 'View/cliente.php';
         }
     }
-    // consultar cliente
+    // consultar cliente (com limite inicial + botão Carregar mais)
     public function consultar_Cliente($nome_fantasia, $razao_social, $cnpj_cliente)
     {
-        // instancia a classe
         $objCliente = new Cliente();
-        // Invocar o método da classe cliente para consultar o cliente
-        if ($objCliente->consultarCliente($nome_fantasia, $razao_social, $cnpj_cliente) == true) {
-            // Inicia a sessão
-            session_start();
-            $cliente = $objCliente->consultarCliente($nome_fantasia, $razao_social, $cnpj_cliente);
-            // Carregar o menu
+        $total = $objCliente->contarClientes($nome_fantasia, $razao_social, $cnpj_cliente);
+        $cliente = $objCliente->consultarCliente($nome_fantasia, $razao_social, $cnpj_cliente, self::LIMITE_PAGINA_CONSULTA, 0);
+        if (!empty($cliente)) {
+            $this->registrarPaginacao('cliente', [
+                'nome_fantasia' => $nome_fantasia,
+                'razao_social'  => $razao_social,
+                'cnpj_cliente'  => $cnpj_cliente,
+            ], count($cliente), $total);
             $menu = $this->menu();
-            // Incluir a view do cliente
-            include_once 'view/cliente.php';
+            include_once 'View/cliente.php';
         } else {
-            session_start();
-            // Carregar o menu
+            $this->limparConsultaAtiva('cliente');
             $menu = $this->menu();
-            // Incluir a view do usuário
-            include_once 'view/cliente.php';
-            // Exibir mensagem de erro
+            include_once 'View/cliente.php';
             $this->mostrarMensagemErro("Cliente não encontrado");
         }
     }
@@ -3649,7 +4590,7 @@ class Controller
 
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_cliente">';
 
         foreach ($cliente as $valor) {
             // Formata limite de crédito
@@ -3684,13 +4625,13 @@ class Controller
                 // Célula de Ações para Admins
                 print '<td>';
                 print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_cliente' . $valor->id_cliente . '">
+                print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_cliente' . $valor->id_cliente . '" title="Alterar Cliente">
                                     <i class="bi bi-pencil-square"></i>
                                 </button>';
-                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_cliente' . $valor->id_cliente . '">
+                print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_cliente' . $valor->id_cliente . '" title="Excluir Cliente">
                                     <i class="bi bi-trash"></i>
                                 </button>';
-                print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_cliente' . $valor->id_cliente . '">
+                print '<button class="btn btn-info btn-sm text-white" data-bs-toggle="modal" data-bs-target="#detalhes_cliente' . $valor->id_cliente . '" title="Detalhes do Cliente">
                                     <i class="bi bi-eye"></i>
                                 </button>';
                 print '</div>';
@@ -3709,8 +4650,9 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('cliente', 'tbody_consulta_cliente');
     }
-    // modal de detalhes de um único cliente
+    // modal de detalhes de um único cliente (layout organizado com hero + 3 seções claras)
     public function modalDetalhesCliente($cliente)
     {
         if (empty($cliente)) return;
@@ -3735,69 +4677,88 @@ class Controller
                 }
             }
 
+            $idCli      = (int)$valor->id_cliente;
+            $fantasia   = htmlspecialchars($valor->nome_fantasia ?? '', ENT_QUOTES, 'UTF-8');
+            $razao      = htmlspecialchars($valor->razao_social ?? '', ENT_QUOTES, 'UTF-8');
+            $rep        = htmlspecialchars($valor->nome_representante ?? '', ENT_QUOTES, 'UTF-8');
+            $cnpjFmt    = htmlspecialchars($this->aplicarMascaraCNPJ($valor->cnpj_cliente ?? ''), ENT_QUOTES, 'UTF-8');
+            $emailEsc   = htmlspecialchars($valor->email ?? '', ENT_QUOTES, 'UTF-8');
+            $ieEsc      = !empty($valor->inscricao_estadual) ? htmlspecialchars($valor->inscricao_estadual, ENT_QUOTES, 'UTF-8') : '<span class="text-muted fw-normal">Não informada</span>';
+            $limiteFmt  = 'R$ ' . number_format((float)$valor->limite_credito, 2, ',', '.');
+            $chipsCel   = !empty($celular)
+                ? '<div class="sgha-chip-list">' . implode('', array_map(fn($n) => '<span class="sgha-chip"><i class="bi bi-phone"></i>' . htmlspecialchars($n, ENT_QUOTES, 'UTF-8') . '</span>', $celular)) . '</div>'
+                : '<span class="text-muted fw-normal">Não informado</span>';
+            $chipsFixo  = !empty($fixo)
+                ? '<div class="sgha-chip-list">' . implode('', array_map(fn($n) => '<span class="sgha-chip"><i class="bi bi-telephone"></i>' . htmlspecialchars($n, ENT_QUOTES, 'UTF-8') . '</span>', $fixo)) . '</div>'
+                : '<span class="text-muted fw-normal">Não informado</span>';
+
             print '
-        <div class="modal fade" id="detalhes_cliente' . $valor->id_cliente . '" tabindex="-1"
-            aria-labelledby="detalhesClienteLabel' . $valor->id_cliente . '" aria-hidden="true">
-            <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal fade sgha-modal" id="detalhes_cliente' . $idCli . '" tabindex="-1"
+            aria-labelledby="detalhesClienteLabel' . $idCli . '" aria-hidden="true">
+            <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
                 <div class="modal-content">
 
-                    <div class="modal-header bg-info text-white">
-                        <h5 class="modal-title" id="detalhesClienteLabel' . $valor->id_cliente . '">
-                            Detalhes do Cliente
+                    <div class="modal-header sgha-modal-header--info">
+                        <h5 class="modal-title" id="detalhesClienteLabel' . $idCli . '">
+                            <i class="bi bi-person-vcard"></i> Detalhes do Cliente
                         </h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
                     </div>
 
                     <div class="modal-body">
-                        <div class="container text-center"> <!-- centraliza todo o conteúdo -->
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Nome do Representante:</strong><br>' . htmlspecialchars($valor->nome_representante) . '</div>
-                                <div class="col-md-6"><strong>Razão Social:</strong><br>' . htmlspecialchars($valor->razao_social) . '</div>
+                        <div class="sgha-detail-hero">
+                            <div class="sgha-detail-hero-main">
+                                <div class="sgha-detail-avatar"><i class="bi bi-building-check"></i></div>
+                                <div>
+                                    <h6 class="sgha-detail-hero-title">' . $fantasia . '</h6>
+                                    <div class="sgha-detail-hero-sub">' . $razao . ' &middot; CNPJ: ' . $cnpjFmt . '</div>
+                                </div>
                             </div>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Nome Fantasia:</strong><br>' . htmlspecialchars($valor->nome_fantasia) . '</div>
-                                <div class="col-md-6"><strong>CNPJ:</strong><br>' . $this->aplicarMascaraCNPJ($valor->cnpj_cliente) . '</div>
+                            <div class="sgha-detail-kpi">
+                                <span class="sgha-detail-kpi-label">Limite de Crédito</span>
+                                <span class="sgha-detail-kpi-value">' . $limiteFmt . '</span>
                             </div>
+                        </div>
 
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Email:</strong><br>' . htmlspecialchars($valor->email) . '</div>
-                                <div class="col-md-6"><strong>Inscrição Estadual:</strong><br>' . htmlspecialchars($valor->inscricao_estadual) . '</div>
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-briefcase me-1"></i> Dados Cadastrais e Fiscais</span>
                             </div>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Limite de Crédito:</strong><br>R$ ' .
-                number_format($valor->limite_credito, 2, ',', '.') . '</div>
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-person"></i> Representante</span><span class="sgha-detail-value">' . $rep . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-building"></i> Razão Social</span><span class="sgha-detail-value">' . $razao . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-shop"></i> Nome Fantasia</span><span class="sgha-detail-value">' . $fantasia . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-card-text"></i> CNPJ</span><span class="sgha-detail-value">' . $cnpjFmt . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-file-earmark-text"></i> Inscrição Estadual</span><span class="sgha-detail-value">' . $ieEsc . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-envelope"></i> E-mail</span><span class="sgha-detail-value">' . ($emailEsc !== '' ? '<a href="mailto:' . $emailEsc . '" class="text-decoration-none">' . $emailEsc . '</a>' : '<span class="text-muted fw-normal">—</span>') . '</span></div>
                             </div>
+                        </div>
 
-                            <hr>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>Celular:</strong><br>' .
-                (!empty($celular) ? implode('<br>', $celular) : '<span class="text-muted">—</span>') . '</div>
-                                <div class="col-md-6"><strong>Fixo:</strong><br>' .
-                (!empty($fixo) ? implode('<br>', $fixo) : '<span class="text-muted">—</span>') . '</div>
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-telephone me-1"></i> Contatos</span>
                             </div>
-
-                            <hr>
-
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-4"><strong>Cidade:</strong><br>' . htmlspecialchars($valor->cidade) . '</div>
-                                <div class="col-md-4"><strong>Estado:</strong><br>' . htmlspecialchars($valor->estado) . '</div>
-                                <div class="col-md-4"><strong>Bairro:</strong><br>' . htmlspecialchars($valor->bairro) . '</div>
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-phone"></i> Celular</span><div class="sgha-detail-value">' . $chipsCel . '</div></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-telephone"></i> Fixo</span><div class="sgha-detail-value">' . $chipsFixo . '</div></div>
                             </div>
+                        </div>
 
-                            <div class="row mb-2 align-items-center">
-                                <div class="col-md-6"><strong>CEP:</strong><br>' . $this->aplicarMascaraCEP($valor->cep) . '</div>
-                                <div class="col-md-6"><strong>Complemento:</strong><br>' . htmlspecialchars($valor->complemento) . '</div>
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-geo-alt me-1"></i> Endereço</span>
                             </div>
-
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-mailbox"></i> CEP</span><span class="sgha-detail-value">' . htmlspecialchars($this->aplicarMascaraCEP($valor->cep ?? ''), ENT_QUOTES, 'UTF-8') . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-geo"></i> Cidade / UF</span><span class="sgha-detail-value">' . htmlspecialchars($valor->cidade ?? '', ENT_QUOTES, 'UTF-8') . ' — ' . htmlspecialchars($valor->estado ?? '', ENT_QUOTES, 'UTF-8') . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-signpost"></i> Bairro</span><span class="sgha-detail-value">' . htmlspecialchars($valor->bairro ?? '', ENT_QUOTES, 'UTF-8') . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-house"></i> Complemento</span><span class="sgha-detail-value">' . (!empty($valor->complemento) ? htmlspecialchars($valor->complemento, ENT_QUOTES, 'UTF-8') : '<span class="text-muted fw-normal">Não informado</span>') . '</span></div>
+                            </div>
                         </div>
                     </div>
 
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>
                     </div>
 
                 </div>
@@ -3825,11 +4786,11 @@ class Controller
         $objcliente = new Cliente();
         // invocando o metodo de validar cnpj e o metodo de cadastrar cliente
         if ($this->validarCNPJ($cnpj_cliente) == false) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/cliente.php';
+            include_once 'View/cliente.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("CNPJ inválido");
         } else {
@@ -3848,19 +4809,19 @@ class Controller
                 $cep,
                 $complemento
             ) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/cliente.php';
+                include_once 'View/cliente.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Cliente cadastrado com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/cliente.php';
+                include_once 'View/cliente.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao cadastrar Cliente");
             }
@@ -3870,14 +4831,14 @@ class Controller
     public function modal_CadastroCliente()
     {
         // Mantém o modal 'xl' (extra-largo) para ter espaço
-        print '<div class="modal fade" id="modal_cliente" tabindex="-1" aria-labelledby="modalClienteLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="modal_cliente" tabindex="-1" aria-labelledby="modalClienteLabel" aria-hidden="true">';
         print '   <div class="modal-dialog modal-dialog-centered modal-xl">';
         print '     <div class="modal-content">';
 
         // Cabeçalho da Modal
-        print '       <div class="modal-header">';
-        print '         <h6 class="modal-title" id="modalClienteLabel">Novo Cliente</h6>';
-        print '         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '       <div class="modal-header sgha-modal-header--primary">';
+        print '         <h5 class="modal-title" id="modalClienteLabel"><i class="bi bi-person-plus-fill"></i> Novo Cliente</h5>';
+        print '         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '       </div>';
 
         // Corpo da Modal
@@ -4052,20 +5013,19 @@ class Controller
         // instancia a classe
         $objcliente = new Cliente();
 
-        // verificar se o cnpj digitado ja foi cadastrado
-        if ($objcliente->verificarCliente($cnpj_cliente) == true) {
-            session_start();
+        // verificar se o cnpj digitado ja pertence a OUTRO cliente
+        if ($objcliente->verificarCliente($cnpj_cliente, $id_cliente) == true) {
             $menu = $this->menu();
-            $this->mostrarMensagemErro("Esse CNPJ ja pertence a um cliente");
-            include_once 'view/cliente.php';
+            include_once 'View/cliente.php';
+            $this->mostrarMensagemErro("Esse CNPJ já pertence a outro cliente");
         } else {
             // Invocar o método de validar cnpj e o metodo de alterar cliente
             if ($this->validarCNPJ($cnpj_cliente) == false) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/cliente.php';
+                include_once 'View/cliente.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("CNPJ inválido");
             } else {
@@ -4085,19 +5045,19 @@ class Controller
                     $cep,
                     $complemento
                 ) == true) {
-                    session_start();
+                    if (session_status() === PHP_SESSION_NONE) { session_start(); }
                     // Carregar o menu
                     $menu = $this->menu();
                     // Incluir a view do usuário
-                    include_once 'view/cliente.php';
+                    include_once 'View/cliente.php';
                     // Exibir mensagem de sucesso
                     $this->mostrarMensagemSucesso("Cliente alterado com sucesso");
                 } else {
-                    session_start();
+                    if (session_status() === PHP_SESSION_NONE) { session_start(); }
                     // Carregar o menu
                     $menu = $this->menu();
                     // Incluir a view do usuário
-                    include_once 'view/cliente.php';
+                    include_once 'View/cliente.php';
                     // Exibir mensagem de erro
                     $this->mostrarMensagemErro("Erro ao alterar Cliente");
                 }
@@ -4121,14 +5081,14 @@ class Controller
         $complemento
     ) {
         // MUDANÇA: de modal-lg para modal-xl
-        print '<div class="modal fade" id="alterar_cliente' . $id_cliente . '" tabindex="-1" aria-labelledby="alterarClienteLabel' . $id_cliente . '" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_cliente' . $id_cliente . '" tabindex="-1" aria-labelledby="alterarClienteLabel' . $id_cliente . '" aria-hidden="true">';
         print '   <div class="modal-dialog modal-dialog-centered modal-xl">';
         print '     <div class="modal-content">';
 
         // Cabeçalho
-        print '       <div class="modal-header">';
-        print '         <h6 class="modal-title" id="alterarClienteLabel' . $id_cliente . '">Alterar Cliente</h6>';
-        print '         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '       <div class="modal-header sgha-modal-header--edit">';
+        print '         <h5 class="modal-title" id="alterarClienteLabel' . $id_cliente . '"><i class="bi bi-pencil-square"></i> Alterar Cliente</h5>';
+        print '         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '       </div>';
 
         // Corpo
@@ -4228,7 +5188,7 @@ class Controller
 
         print '                   <div class="col-md-12">'; // Ajustado de 8 para 12
         print '                     <label for="complemento_' . $id_cliente . '" class="form-label">Complemento</label>';
-        print '                     <input type="text" class="form-control" id="complemento_' . $id_cliente . '" name="complemento" value="' . htmlspecialchars($complemento) . '" readonly>';
+        print '                     <input type="text" class="form-control" id="complemento_' . $id_cliente . '" name="complemento" value="' . htmlspecialchars($complemento ?? '') . '">';
         print '                   </div>';
 
         print '                 </div>'; // row g-3 (interno)
@@ -4369,28 +5329,28 @@ class Controller
         $objcliente = new Cliente();
         // invocar o metodo de  verificar se o cliente tem pedidos
         if ($objcliente->clienteEmAlgumPedido($id_cliente) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do usuário
-            include_once 'view/cliente.php';
+            include_once 'View/cliente.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Cliente não pode ser excluído, pois possui pedidos associados");
         } else {
             if ($objcliente->excluirCliente($id_cliente) == true) {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/cliente.php';
+                include_once 'View/cliente.php';
                 // Exibir mensagem de sucesso
                 $this->mostrarMensagemSucesso("Cliente excluído com sucesso");
             } else {
-                session_start();
+                if (session_status() === PHP_SESSION_NONE) { session_start(); }
                 // Carregar o menu
                 $menu = $this->menu();
                 // Incluir a view do usuário
-                include_once 'view/cliente.php';
+                include_once 'View/cliente.php';
                 // Exibir mensagem de erro
                 $this->mostrarMensagemErro("Erro ao excluir Cliente");
             }
@@ -4399,67 +5359,33 @@ class Controller
     // modal excluir cliente
     public function modal_ExcluirCliente($id_cliente, $razao_social)
     {
-        print '<div class="modal fade" id="excluir_cliente' . $id_cliente . '" tabindex="-1" aria-labelledby="excluirClienteLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirClienteLabel">Excluir Cliente</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print '<p>Tem certeza que deseja excluir o Cliente <strong>' . $razao_social . '</strong>?</p>';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_cliente" value="' . $id_cliente . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_cliente" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-    }
-    // select de clientes
-    public function selectClientes($id_cliente = null)
-    {
-        // Instancia a classe
-        $objCliente = new Cliente();
-        // Invocar o método para obter a lista de clientes
-        $clientes = $objCliente->consultarCliente(null, null, null);
-        print '<select name="id_cliente" class="form-select" aria-label="Default select example" id="id_cliente">';
-        print '<option selected value="">Selecione o Cliente </option>';
-        foreach ($clientes as $key => $valor) {
-            if ($valor->id_cliente == $id_cliente) {
-                print '<option selected value="' . $valor->id_cliente . '">' . $valor->nome_fantasia . '</option>';
-            } else {
-                print '<option value="' . $valor->id_cliente . '">' . $valor->nome_fantasia . '</option>';
-            }
-        }
-        print '</select>';
+        $nomeSeguro = htmlspecialchars($razao_social, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_cliente' . $id_cliente,
+            'excluirClienteLabel' . $id_cliente,
+            'Excluir Cliente',
+            'Tem certeza que deseja excluir o cliente <strong>' . $nomeSeguro . '</strong>?',
+            ['id_cliente' => $id_cliente],
+            'excluir_cliente'
+        );
     }
     // FORMA DE PAGAMENTO
 
-    // Método de consultar Forma de Pagamento
+    // Método de consultar Forma de Pagamento (com limite inicial + botão Carregar mais)
     public function consultarForma_Pagamento($forma_pagamento)
     {
-        // Instancia a classe
         $objFormaPagamento = new FormaPagamento();
+        $total = $objFormaPagamento->contarFormasPagamento($forma_pagamento);
+        $formas_pagamento = $objFormaPagamento->consultarFormaPagamento($forma_pagamento, self::LIMITE_PAGINA_CONSULTA, 0);
 
-        // Invocar o método uma única vez e armazenar o resultado
-        $objFormaPagamento->consultarFormaPagamento($forma_pagamento);
-
-        // Verificar se houve retorno de resultados
-        if ($objFormaPagamento->consultarFormaPagamento($forma_pagamento) == true) {
-            session_start();
-            // Passa os resultados para a view
-            $formas_pagamento = $objFormaPagamento->consultarFormaPagamento($forma_pagamento);
-            $this->menu();
-            include_once 'view/pedido.php';
+        if (!empty($formas_pagamento)) {
+            $this->registrarPaginacao('forma_pagamento', ['descricao' => $forma_pagamento], count($formas_pagamento), $total);
+            $menu = $this->menu();
+            include_once 'View/pedido.php';
         } else {
-            $this->menu();
-            include_once 'view/pedido.php';
+            $this->limparConsultaAtiva('pedido');
+            $menu = $this->menu();
+            include_once 'View/pedido.php';
             $this->mostrarMensagemErro("Forma de pagamento não encontrada");
         }
     }
@@ -4470,19 +5396,19 @@ class Controller
         $objFormaPagamento = new FormaPagamento();
         // Invocar o método da classe FormaPagamento para cadastrar a forma de pagamento
         if ($objFormaPagamento->cadastrarFormaPagamento($forma_pagamento) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do pedido
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Forma de pagamento cadastrada com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do pedido
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao cadastrar Forma de pagamento");
         }
@@ -4494,19 +5420,19 @@ class Controller
         $objFormaPagamento = new FormaPagamento();
         // Invocar o método da classe FormaPagamento para alterar a forma de pagamento
         if ($objFormaPagamento->alterarFormaPagamento($id_forma_pagamento, $forma_pagamento) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do pedido
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Forma de pagamento alterada com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view do pedido
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao alterar Forma de pagamento");
         }
@@ -4514,7 +5440,7 @@ class Controller
     // Excluir forma de pagamento
     public function excluirForma_Pagamento($id_forma_pagamento)
     {
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         $objFormaPagamento = new FormaPagamento();
 
         // Chama o método da classe e recebe o retorno estruturado
@@ -4522,7 +5448,7 @@ class Controller
 
         // Carregar o menu
         $menu = $this->menu();
-        include_once 'view/pedido.php';
+        include_once 'View/pedido.php';
 
         // Exibir mensagem de acordo com o resultado
         if ($resultado['sucesso']) {
@@ -4535,12 +5461,12 @@ class Controller
     // modal de alterar forma de pagamento
     public function modalAlterarForma_Pagamento($id_forma_pagamento, $forma_pagamento)
     {
-        print '<div class="modal fade" id="alterar_forma_pagamento' . $id_forma_pagamento . '" tabindex="-1" aria-labelledby="alterarFormaPagamentoLabel" aria-hidden="true">';
+        print '<div class="modal fade sgha-modal" id="alterar_forma_pagamento' . $id_forma_pagamento . '" tabindex="-1" aria-labelledby="alterarFormaPagamentoLabel' . $id_forma_pagamento . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-dialog-centered">';
         print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="alterarFormaPagamentoLabel"> Alterar Forma de Pagamento</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
+        print '<div class="modal-header sgha-modal-header--edit">';
+        print '<h5 class="modal-title" id="alterarFormaPagamentoLabel' . $id_forma_pagamento . '"><i class="bi bi-credit-card-2-front"></i> Alterar Forma de Pagamento</h5>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
         print '<div class="modal-body">';
         print '<form action="index.php" method="post">';
@@ -4577,27 +5503,15 @@ class Controller
     // modal de exclusão de forma de pagamento
     public function modalExcluirForma_Pagamento($id_forma_pagamento, $forma_pagamento)
     {
-        print '<div class="modal fade" id="excluir_forma_pagamento' . $id_forma_pagamento . '" tabindex="-1" aria-labelledby="excluirFormaPagamentoLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirFormaPagamentoLabel">Excluir Forma de Pagamento</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir a forma de pagamento <strong>' . $forma_pagamento . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_forma_pagamento" value="' . $id_forma_pagamento . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_forma_pagamento" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $formaSegura = htmlspecialchars($forma_pagamento, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_forma_pagamento' . $id_forma_pagamento,
+            'excluirFormaPagamentoLabel' . $id_forma_pagamento,
+            'Excluir Forma de Pagamento',
+            'Tem certeza que deseja excluir a forma de pagamento <strong>' . $formaSegura . '</strong>?',
+            ['id_forma_pagamento' => $id_forma_pagamento],
+            'excluir_forma_pagamento'
+        );
     }
     // tabela de consulta de forma de pagamento
     public function tabelaConsultarForma_Pagamento($forma_pagamento)
@@ -4614,15 +5528,15 @@ class Controller
 
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_forma_pagamento">';
         foreach ($forma_pagamento as $valor) {
             print '<tr>';
             print '<td>' . $valor->descricao . '</td>';
 
             print '<td>';
             print '<div class="d-flex gap-2 justify-content-center flex-wrap">';
-            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_forma_pagamento' . $valor->id_forma_pagamento . '"><i class="bi bi-pencil-square"></i></button>';
-            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_forma_pagamento' . $valor->id_forma_pagamento . '"><i class="bi bi-trash"></i></button>';
+            print '<button class="btn btn-warning btn-sm" data-bs-toggle="modal" data-bs-target="#alterar_forma_pagamento' . $valor->id_forma_pagamento . '" title="Alterar Forma de Pagamento"><i class="bi bi-pencil-square"></i></button>';
+            print '<button class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#excluir_forma_pagamento' . $valor->id_forma_pagamento . '" title="Excluir Forma de Pagamento"><i class="bi bi-trash"></i></button>';
             print '</div>';
             print '</td>';
 
@@ -4631,12 +5545,16 @@ class Controller
         print '</tbody>';
         print '</table>';
         print '</div>';
+        $this->renderizarBarraCarregarMais('forma_pagamento', 'tbody_consulta_forma_pagamento');
     }
-    // select de consulta de formas pagamento
+    // select de consulta de formas pagamento (com cache em memória por requisição)
     public function selectConsultaForma_Pagamento($id_forma_pagamento = null)
     {
-        $objFormaPagamento = new FormaPagamento();
-        $formas_pagamento = $objFormaPagamento->consultarFormaPagamento(null);
+        if ($this->cacheFormasPagamento === null) {
+            $objFormaPagamento = new FormaPagamento();
+            $this->cacheFormasPagamento = $objFormaPagamento->consultarFormaPagamento(null) ?: [];
+        }
+        $formas_pagamento = $this->cacheFormasPagamento;
 
         print '<label for="id_forma_pagamento" class="form-label">Forma de Pagamento</label>';
         print '<select name="id_forma_pagamento" id="id_forma_pagamento" class="form-select" aria-label="Selecionar forma de pagamento">';
@@ -4645,28 +5563,37 @@ class Controller
         print "<option value=\"\" $selected>Forma de Pagamento</option>";
 
         // Opções dinâmicas
-        foreach ($formas_pagamento as $forma) {
-            $selected = ($forma->id_forma_pagamento == $id_forma_pagamento) ? 'selected' : '';
-            print "<option value=\"{$forma->id_forma_pagamento}\" $selected>{$forma->descricao}</option>";
+        if (!empty($formas_pagamento) && is_array($formas_pagamento)) {
+            foreach ($formas_pagamento as $forma) {
+                $selected = ($forma->id_forma_pagamento == $id_forma_pagamento) ? 'selected' : '';
+                print "<option value=\"" . htmlspecialchars($forma->id_forma_pagamento) . "\" $selected>" . htmlspecialchars($forma->descricao) . "</option>";
+            }
         }
         print '</select>';
     }
 
     //Pedido
 
-    // metodo de buscar cliente AJAX
+    // metodo de buscar cliente AJAX (resposta estruturada e adaptativa ao layout da modal)
     public function buscarCliente($cliente)
     {
         $objCliente = new Cliente();
         $clientes = $objCliente->consultarClientePedido($cliente);
         if (!empty($clientes)) {
             foreach ($clientes as $valor) {
-                $id_cliente = $valor['id_cliente'];
-                $nome = $valor['nome_fantasia'];
-                print "<span class='list-group-item list-group-item-action cliente-item' data-id='$id_cliente' >$nome</span>";
+                $id_cliente = (int)$valor['id_cliente'];
+                $nome = htmlspecialchars($valor['nome_fantasia'] ?? '', ENT_QUOTES, 'UTF-8');
+                $razao = htmlspecialchars($valor['razao_social'] ?? '', ENT_QUOTES, 'UTF-8');
+                $cnpj = htmlspecialchars($valor['cnpj_cliente'] ?? '', ENT_QUOTES, 'UTF-8');
+                $cnpjBadge = $cnpj !== '' ? "<span class='sgha-ac-badge'><i class='bi bi-card-text'></i>{$cnpj}</span>" : '';
+                $razaoSub = ($razao !== '' && $razao !== $nome) ? "<span class='sgha-ac-sub'>{$razao}</span>" : '';
+                print "<span class='list-group-item list-group-item-action cliente-item sgha-ac-item' data-id='{$id_cliente}' data-nome='{$nome}' data-razao='{$razao}' data-cnpj='{$cnpj}'>
+                    <div class='sgha-ac-title'><span>{$nome}</span>{$cnpjBadge}</div>
+                    {$razaoSub}
+                </span>";
             }
         } else {
-            print "<span class='list-group-item text-danger'>Nenhum cliente encontrado</span>";
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum cliente encontrado</span>";
         }
     }
     // metodo de limite de credito
@@ -4675,7 +5602,7 @@ class Controller
         $objCliente = new Cliente();
         $resultado = $objCliente->verificar_LimiteCredito($id_cliente, $valor_totalPedido);
         // Só retorna algo se o limite foi excedido
-        if ($resultado['status'] === false) {
+        if (is_array($resultado) && isset($resultado['status']) && $resultado['status'] === false) {
             header('Content-Type: application/json');
             echo json_encode([
                 "status" => false,
@@ -4689,44 +5616,147 @@ class Controller
 
         // Se o limite for aceito, não retorna nada
     }
-    // metodo de buscar produto AJAX
+    // metodo de buscar produto AJAX (layout flexível com badges para nunca quebrar a modal)
     public function buscarProduto($produto, $tipo)
     {
         $objProduto = new Produto();
         $produtos = $objProduto->consultarProdutoDinamico($produto);
-        if (!empty($produtos)) {
-            $produtos = array_filter($produtos, function ($produto) {
-                return $produto['quantidade'] > 0;
+        if (!empty($produtos) && !in_array($tipo, ['relatorio', 'consulta'], true)) {
+            $produtos = array_filter($produtos, function ($item) {
+                return (float)$item['quantidade'] > 0;
             });
+        }
+        if (!empty($produtos)) {
             foreach ($produtos as $valor) {
-                $id_produto = $valor['id_produto'];
-                $nome = htmlspecialchars($valor['nome_produto']);
-                $largura = htmlspecialchars($valor['largura']);
-                $cor = htmlspecialchars($valor['cor']);
-                if ($tipo === 'relatorio') {
-                    print "<span class='list-group-item list-group-item-action produto-item'
-                    data-id='{$id_produto}'
-                    data-nome='{$nome}'
-                    data-cor='{$cor}'
-                    data-largura='{$largura}'>
-                    {$nome} - {$cor} - {$largura} (m)
-                </span>";
+                $id_produto = (int)$valor['id_produto'];
+                $nome = htmlspecialchars($valor['nome_produto'] ?? '', ENT_QUOTES, 'UTF-8');
+                $largura = htmlspecialchars($valor['largura'] ?? '', ENT_QUOTES, 'UTF-8');
+                $cor = htmlspecialchars($valor['cor'] ?? '', ENT_QUOTES, 'UTF-8');
+                $valorVendaBruto = (float)($valor['valor_venda'] ?? 0);
+                $quantidadeBruta = (float)($valor['quantidade'] ?? 0);
+                $valorFormatado = number_format($valorVendaBruto, 2, ',', '.');
+                $qtdFormatada = number_format($quantidadeBruta, 2, ',', '.');
+
+                if ($tipo === 'relatorio' || $tipo === 'consulta') {
+                    $estoqueClass = $quantidadeBruta > 0 ? 'sgha-ac-badge--ok' : 'sgha-ac-badge--warn';
+                    print "<span class='list-group-item list-group-item-action produto-item sgha-ac-item'
+                        data-id='{$id_produto}'
+                        data-nome='{$nome}'
+                        data-cor='{$cor}'
+                        data-largura='{$largura}'>
+                        <div class='sgha-ac-title'><span>{$nome}</span><span class='sgha-ac-badge {$estoqueClass}'>Est.: {$qtdFormatada} m</span></div>
+                        <div class='sgha-ac-meta'>
+                            <span class='sgha-ac-badge'>Cor: {$cor}</span>
+                            <span class='sgha-ac-badge'>Larg.: {$largura} m</span>
+                        </div>
+                    </span>";
                 } else {
-                    $valor_venda = ($valor['valor_venda']);
-                    $quantidade = ($valor['quantidade']);
-                    print "<span class='list-group-item list-group-item-action produto-item'
-                    data-id='{$id_produto}'
-                    data-nome='{$nome}'
-                    data-largura='{$largura}'
-                    data-cor='{$cor}'
-                    data-valorVenda='{$valor_venda}'
-                    data-quantidade='{$quantidade}'>
-                    {$nome} - Cor: {$cor} - Largura: {$largura} (m) - Valor: R$ {$valor_venda} - Qtd.: {$quantidade} (m)
-                </span>";
+                    $valor_venda = htmlspecialchars((string)($valor['valor_venda'] ?? '0'), ENT_QUOTES, 'UTF-8');
+                    $quantidade = htmlspecialchars((string)($valor['quantidade'] ?? '0'), ENT_QUOTES, 'UTF-8');
+                    print "<span class='list-group-item list-group-item-action produto-item sgha-ac-item'
+                        data-id='{$id_produto}'
+                        data-nome='{$nome}'
+                        data-largura='{$largura}'
+                        data-cor='{$cor}'
+                        data-valorVenda='{$valor_venda}'
+                        data-quantidade='{$quantidade}'>
+                        <div class='sgha-ac-title'>
+                            <span>{$nome}</span>
+                            <span class='sgha-ac-badge sgha-ac-badge--accent'>R$ {$valorFormatado}</span>
+                        </div>
+                        <div class='sgha-ac-meta'>
+                            <span class='sgha-ac-badge'>Cor: {$cor}</span>
+                            <span class='sgha-ac-badge'>Larg.: {$largura} m</span>
+                            <span class='sgha-ac-badge sgha-ac-badge--ok'>Est.: {$qtdFormatada} m</span>
+                        </div>
+                    </span>";
                 }
             }
         } else {
-            print "<span class='list-group-item text-danger'>Nenhum produto encontrado</span>";
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum produto encontrado</span>";
+        }
+    }
+
+    // Busca dinâmica AJAX de usuários para autocomplete em modais de consulta
+    public function buscarUsuarioDinamico($termo)
+    {
+        $objUsuario = new Usuario();
+        $usuarios = $objUsuario->consultarUsuarioDinamico($termo);
+        if (!empty($usuarios)) {
+            foreach ($usuarios as $valor) {
+                $id = (int)$valor['id_usuario'];
+                $nome = htmlspecialchars($valor['nome_usuario'] ?? '', ENT_QUOTES, 'UTF-8');
+                $email = htmlspecialchars($valor['email'] ?? '', ENT_QUOTES, 'UTF-8');
+                $perfil = htmlspecialchars($valor['perfil_usuario'] ?? 'Sem perfil', ENT_QUOTES, 'UTF-8');
+                print "<span class='list-group-item list-group-item-action usuario-item sgha-ac-item' data-id='{$id}' data-nome='{$nome}'>
+                    <div class='sgha-ac-title'><span>{$nome}</span><span class='sgha-ac-badge sgha-ac-badge--accent'>{$perfil}</span></div>
+                    <span class='sgha-ac-sub'>{$email}</span>
+                </span>";
+            }
+        } else {
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum usuário encontrado</span>";
+        }
+    }
+
+    // Busca dinâmica AJAX de perfis de usuário
+    public function buscarPerfilDinamico($termo)
+    {
+        $objPerfil = new Perfil();
+        $perfis = $objPerfil->consultarPerfilDinamico($termo);
+        if (!empty($perfis)) {
+            foreach ($perfis as $valor) {
+                $id = (int)$valor['id_perfil'];
+                $perfil = htmlspecialchars($valor['perfil_usuario'] ?? '', ENT_QUOTES, 'UTF-8');
+                print "<span class='list-group-item list-group-item-action perfil-item sgha-ac-item' data-id='{$id}' data-nome='{$perfil}'>
+                    <div class='sgha-ac-title'><span><i class='bi bi-person-badge text-primary me-1'></i>{$perfil}</span></div>
+                </span>";
+            }
+        } else {
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum perfil encontrado</span>";
+        }
+    }
+
+    // Busca dinâmica AJAX de formas de pagamento
+    public function buscarFormaPagamentoDinamico($termo)
+    {
+        $objForma = new FormaPagamento();
+        $formas = $objForma->consultarFormaPagamentoDinamico($termo);
+        if (!empty($formas)) {
+            foreach ($formas as $valor) {
+                $id = (int)$valor['id_forma_pagamento'];
+                $descricao = htmlspecialchars($valor['descricao'] ?? '', ENT_QUOTES, 'UTF-8');
+                print "<span class='list-group-item list-group-item-action forma-item sgha-ac-item' data-id='{$id}' data-nome='{$descricao}'>
+                    <div class='sgha-ac-title'><span><i class='bi bi-credit-card text-primary me-1'></i>{$descricao}</span></div>
+                </span>";
+            }
+        } else {
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhuma forma de pagamento encontrada</span>";
+        }
+    }
+
+    // Busca dinâmica AJAX de pedidos por número ou nome do cliente
+    public function buscarNumeroPedidoDinamico($termo)
+    {
+        $objPedido = new Pedido();
+        $pedidos = $objPedido->consultarNumeroPedidoDinamico($termo);
+        if (!empty($pedidos)) {
+            foreach ($pedidos as $valor) {
+                $id = (int)$valor['id_pedido'];
+                $numero = htmlspecialchars((string)($valor['numero_pedido'] ?? ''), ENT_QUOTES, 'UTF-8');
+                $cliente = htmlspecialchars($valor['nome_fantasia'] ?? '', ENT_QUOTES, 'UTF-8');
+                $status = htmlspecialchars($valor['status_pedido'] ?? '', ENT_QUOTES, 'UTF-8');
+                $total = number_format((float)($valor['valor_total'] ?? 0), 2, ',', '.');
+                $badgeStatus = ($status === 'Finalizado') ? 'sgha-ac-badge--ok' : (($status === 'Cancelado') ? 'sgha-ac-badge--warn' : 'sgha-ac-badge--accent');
+                print "<span class='list-group-item list-group-item-action pedido-item sgha-ac-item' data-id='{$id}' data-nome='{$numero}' data-cliente='{$cliente}'>
+                    <div class='sgha-ac-title'><span>Pedido #{$numero}</span><span class='sgha-ac-badge {$badgeStatus}'>{$status}</span></div>
+                    <div class='sgha-ac-meta'>
+                        <span class='sgha-ac-badge'>{$cliente}</span>
+                        <span class='sgha-ac-badge'>R$ {$total}</span>
+                    </div>
+                </span>";
+            }
+        } else {
+            print "<span class='list-group-item sgha-ac-empty'><i class='bi bi-search'></i>Nenhum pedido encontrado</span>";
         }
     }
     // verificar a quantidade do produto no banco de dados
@@ -4761,28 +5791,28 @@ class Controller
             $valor_frete,
             $itens
         ) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             if ($origem === 'pedido') {
                 // Incluir a view do pedido
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
                 // Incluir a view do pedido
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Pedido cadastrado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             if ($origem === 'pedido') {
                 // Incluir a view do pedido
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
                 // Incluir a view do pedido
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao cadastrar Pedido");
@@ -4795,33 +5825,59 @@ class Controller
         $status_pedido,
         $data_pedido,
         $id_forma_pagamento,
-        $origem
+        $origem,
+        $cliente_nome = ''
     ) {
         // Instanciar a classe
         $objPedido = new Pedido();
+
+        $total = $objPedido->contarPedidos(
+            $numero_pedido,
+            $id_cliente,
+            $status_pedido,
+            $data_pedido,
+            $id_forma_pagamento,
+            $cliente_nome
+        );
 
         $pedidos = $objPedido->consultarPedido(
             $numero_pedido,
             $id_cliente,
             $status_pedido,
             $data_pedido,
-            $id_forma_pagamento
+            $id_forma_pagamento,
+            $cliente_nome,
+            self::LIMITE_PAGINA_CONSULTA,
+            0
         );
 
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
 
-        if (empty($pedidos)) {
-            $this->mostrarMensagemErro("Nenhum pedido encontrado");
+        if (!empty($pedidos)) {
+            $this->registrarPaginacao('pedido', [
+                'numero_pedido'      => $numero_pedido,
+                'id_cliente'         => $id_cliente,
+                'cliente_nome'       => $cliente_nome,
+                'status_pedido'      => $status_pedido,
+                'data_pedido'        => $data_pedido,
+                'id_forma_pagamento' => $id_forma_pagamento,
+            ], count($pedidos), $total, (string)$origem);
+        } else {
+            $this->limparConsultaAtiva($origem === 'principal' ? 'principal' : 'pedido');
         }
 
         // Carregar o menu
         $menu = $this->menu();
 
-        // Incluir a View correta com base na origem
+        // Incluir a View correta com base na origem (sempre ANTES da modal de erro)
         if ($origem === 'principal') {
-            include_once 'view/principal.php';
+            include_once 'View/principal.php';
         } else {
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
+        }
+
+        if (empty($pedidos)) {
+            $this->mostrarMensagemErro("Nenhum pedido encontrado");
         }
         exit;
     }
@@ -4844,7 +5900,7 @@ class Controller
         print '<th scope="col">Ações</th>';
         print '</tr>';
         print '</thead>';
-        print '<tbody>';
+        print '<tbody id="tbody_consulta_pedido">';
 
         // CORREÇÃO: O loop agora itera sobre o array de pedidos já agrupado
         foreach ($pedidos as $pedido) {
@@ -4854,7 +5910,22 @@ class Controller
             print '<th scope="row">' . htmlspecialchars($pedido['numero_pedido']) . '</th>';
             print '<td>' . htmlspecialchars($pedido['nome_fantasia']) . '</td>';
             print '<td>' . date('d/m/Y', strtotime($pedido['data_pedido'])) . '</td>';
-            print '<td>' . htmlspecialchars($status) . '</td>';
+            $badgeSt = 'bg-secondary';
+            $iconeSt = 'bi-clock';
+            if ($status === 'Finalizado') {
+                $badgeSt = 'bg-success';
+                $iconeSt = 'bi-check-circle-fill';
+            } elseif ($status === 'Cancelado') {
+                $badgeSt = 'bg-danger';
+                $iconeSt = 'bi-x-circle-fill';
+            } elseif ($status === 'Aguardando Pagamento') {
+                $badgeSt = 'bg-info text-white';
+                $iconeSt = 'bi-hourglass-split';
+            } elseif ($status === 'Pendente') {
+                $badgeSt = 'bg-warning text-dark';
+                $iconeSt = 'bi-exclamation-circle-fill';
+            }
+            print '<td><span class="badge ' . $badgeSt . '"><i class="bi ' . $iconeSt . ' me-1"></i>' . htmlspecialchars($status) . '</span></td>';
             print '<td>R$ ' . number_format($pedido['valor_total'], 2, ',', '.') . '</td>';
 
             // Ações
@@ -4895,87 +5966,152 @@ class Controller
             print '</tr>';
         }
         print '</tbody></table></div>';
+        $this->renderizarBarraCarregarMais('pedido', 'tbody_consulta_pedido');
     }
-    // modal de detalhes do pedido
+    // modal de detalhes do pedido (layout executivo com hero, status semântico, resumo financeiro e itens)
     public function modalDetalhesPedido($pedidos)
     {
         if (empty($pedidos)) return;
 
         // CORREÇÃO: O loop agora itera sobre o array de pedidos já agrupado
         foreach ($pedidos as $pedido) {
-            $itens = $pedido['itens'];
+            $itens = $pedido['itens'] ?? [];
+            $numeroEsc = htmlspecialchars((string)$pedido['numero_pedido'], ENT_QUOTES, 'UTF-8');
+            $clienteEsc = htmlspecialchars((string)($pedido['nome_fantasia'] ?? ''), ENT_QUOTES, 'UTF-8');
+            $status = (string)($pedido['status_pedido'] ?? '');
+            $statusEsc = htmlspecialchars($status, ENT_QUOTES, 'UTF-8');
+            $formaEsc = htmlspecialchars((string)($pedido['descricao_forma_pagamento'] ?? 'Não informada'), ENT_QUOTES, 'UTF-8');
+            $usuarioEsc = htmlspecialchars((string)($pedido['nome_usuario'] ?? ''), ENT_QUOTES, 'UTF-8');
+            $dataPedFmt = !empty($pedido['data_pedido']) ? date('d/m/Y H:i', strtotime($pedido['data_pedido'])) : '—';
+            $dataFinFmt = !empty($pedido['data_finalizacao']) ? date('d/m/Y H:i', strtotime($pedido['data_finalizacao'])) : '';
+            $valorFrete = (float)($pedido['valor_frete'] ?? 0);
+            $valorTotal = (float)($pedido['valor_total'] ?? 0);
+            $subtotalItens = 0.0;
+            foreach ($itens as $it) {
+                $subtotalItens += (float)($it['totalValor_produto'] ?? 0);
+            }
 
-            print '
-        <div class="modal fade" id="detalhes_pedido' . htmlspecialchars($pedido['numero_pedido']) . '" tabindex="-1" aria-labelledby="detalhesPedidoLabel' . htmlspecialchars($pedido['numero_pedido']) . '" aria-hidden="true">
-            <div class="modal-dialog modal-lg modal-dialog-scrollable">
-                <div class="modal-content">
-                    <div class="modal-header bg-info text-white">
-                        <h5 class="modal-title" id="detalhesPedidoLabel' . htmlspecialchars($pedido['numero_pedido']) . '">Pedido Nº ' . htmlspecialchars($pedido['numero_pedido']) . '</h5>
-                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
-                    </div>
-                    <div class="modal-body">
-                        <div class="container-fluid">
-
-                            <div class="row mb-3">
-                                <div class="col-12">
-                                    <h6 class="text-primary border-bottom pb-1">Informações do Cliente</h6>
-                                </div>
-                                <div class="col-md-6"><strong>Cliente:</strong> ' . htmlspecialchars($pedido['nome_fantasia']) . '</div>
-                                <div class="col-md-6"><strong>Data do Pedido:</strong> ' . date('d/m/Y', strtotime($pedido['data_pedido'])) . '</div>
-                            </div>
-
-                            <div class="row mb-3">
-                                <div class="col-12">
-                                    <h6 class="text-primary border-bottom pb-1">Dados do Pedido</h6>
-                                </div>
-                                <div class="col-md-6"><strong>Status:</strong> ' . htmlspecialchars($pedido['status_pedido']) . '</div>
-                                <div class="col-md-6"><strong>Forma de Pagamento:</strong> ' . htmlspecialchars($pedido['descricao_forma_pagamento']) . '</div>
-                                <div class="col-md-6 mt-2"><strong>Valor Total:</strong> R$ ' . number_format($pedido['valor_total'], 2, ',', '.') . '</div>
-                                <div class="col-md-6 mt-2"><strong>Valor do Frete:</strong> R$ ' . number_format($pedido['valor_frete'], 2, ',', '.') . '</div>
-                            </div>
-
-                            <div class="row">
-                                <div class="col-12">
-                                    <h6 class="text-primary border-bottom pb-1">Itens do Pedido</h6>
-                                    <div class="table-responsive">
-                                        <table class="table table-bordered table-sm align-middle">
-                                            <thead class="table-light">
-                                                <tr>
-                                                    <th>Produto</th>
-                                                    <th>Cor</th>
-                                                    <th class="text-center">Largura (m)</th>
-                                                    <th class="text-center">Quantidade (m)</th>
-                                                    <th class="text-end">Valor Unitário (R$)</th>
-                                                    <th class="text-end">Total Produto (R$)</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>';
-            if (!empty($itens)) {
-                foreach ($itens as $item) {
-                    print '
-                                                <tr>
-                                                    <td>' . htmlspecialchars($item['nome_produto']) . '</td>
-                                                    <td>' . (!empty($item['nome_cor']) ? htmlspecialchars($item['nome_cor']) : '-') . '</td>
-                                                    <td class="text-center">' . (!empty($item['largura']) ? number_format($item['largura'], 2, ',', '.') : '-') . '</td>
-                                                    <td class="text-center">' . number_format($item['quantidade'], 2, ',', '.') . '</td>
-                                                    <td class="text-end">' . number_format($item['valor_unitario'], 2, ',', '.') . '</td>
-                                                    <td class="text-end">' . number_format($item['totalValor_produto'], 2, ',', '.') . '</td>
-                                                </tr>';
-                }
-            } else {
-                print '<tr><td colspan="6" class="text-center">Nenhum item encontrado para este pedido.</td></tr>';
+            $badgeStatusClass = 'bg-secondary';
+            $iconeStatus = 'bi-clock';
+            if ($status === 'Finalizado') {
+                $badgeStatusClass = 'bg-success';
+                $iconeStatus = 'bi-check-circle-fill';
+            } elseif ($status === 'Cancelado') {
+                $badgeStatusClass = 'bg-danger';
+                $iconeStatus = 'bi-x-circle-fill';
+            } elseif ($status === 'Aguardando Pagamento') {
+                $badgeStatusClass = 'bg-info text-white';
+                $iconeStatus = 'bi-hourglass-split';
+            } elseif ($status === 'Pendente') {
+                $badgeStatusClass = 'bg-warning text-dark';
+                $iconeStatus = 'bi-exclamation-circle-fill';
             }
 
             print '
-                                            </tbody>
-                                        </table>
+        <div class="modal fade sgha-modal" id="detalhes_pedido' . $numeroEsc . '" tabindex="-1" aria-labelledby="detalhesPedidoLabel' . $numeroEsc . '" aria-hidden="true">
+            <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+                <div class="modal-content">
+                    <div class="modal-header sgha-modal-header--info">
+                        <h5 class="modal-title" id="detalhesPedidoLabel' . $numeroEsc . '"><i class="bi bi-receipt"></i> Pedido #' . $numeroEsc . '</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="sgha-detail-hero">
+                            <div class="sgha-detail-hero-main">
+                                <div class="sgha-detail-avatar"><i class="bi bi-bag-check"></i></div>
+                                <div>
+                                    <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+                                        <h6 class="sgha-detail-hero-title">Pedido #' . $numeroEsc . '</h6>
+                                        <span class="badge ' . $badgeStatusClass . '"><i class="bi ' . $iconeStatus . ' me-1"></i>' . $statusEsc . '</span>
                                     </div>
+                                    <div class="sgha-detail-hero-sub"><i class="bi bi-building me-1"></i>' . $clienteEsc . ' &middot; <i class="bi bi-calendar3 me-1"></i>' . $dataPedFmt . '</div>
                                 </div>
+                            </div>
+                            <div class="sgha-detail-kpi">
+                                <span class="sgha-detail-kpi-label">Valor Total</span>
+                                <span class="sgha-detail-kpi-value">R$ ' . number_format($valorTotal, 2, ',', '.') . '</span>
+                            </div>
+                        </div>
+
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-info-circle me-1"></i> Resumo do Pedido</span>
+                            </div>
+                            <div class="sgha-detail-grid">
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-person-badge"></i> Cliente</span><span class="sgha-detail-value">' . $clienteEsc . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-credit-card"></i> Pagamento</span><span class="sgha-detail-value">' . $formaEsc . '</span></div>
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-truck"></i> Frete</span><span class="sgha-detail-value">R$ ' . number_format($valorFrete, 2, ',', '.') . '</span></div>';
+            if ($usuarioEsc !== '') {
+                print '
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-person-check"></i> Registrado por</span><span class="sgha-detail-value">' . $usuarioEsc . '</span></div>';
+            }
+            if ($dataFinFmt !== '') {
+                print '
+                                <div class="sgha-detail-card"><span class="sgha-detail-label"><i class="bi bi-calendar-check"></i> Finalização</span><span class="sgha-detail-value">' . $dataFinFmt . '</span></div>';
+            }
+            print '
+                            </div>
+                        </div>
+
+                        <div class="sgha-detail-section">
+                            <div class="sgha-detail-section-title">
+                                <span><i class="bi bi-list-ul me-1"></i> Itens do Pedido</span>
+                                <span class="sgha-ac-badge sgha-ac-badge--accent">' . count($itens) . ' ' . (count($itens) === 1 ? 'item' : 'itens') . '</span>
+                            </div>
+                            <div class="table-responsive rounded-3 border bg-white">
+                                <table class="table table-hover table-sm align-middle mb-0">
+                                    <thead class="table-light">
+                                        <tr>
+                                            <th>Produto</th>
+                                            <th>Cor</th>
+                                            <th class="text-center">Larg. (m)</th>
+                                            <th class="text-center">Qtd. (m)</th>
+                                            <th class="text-end">Unitário</th>
+                                            <th class="text-end">Subtotal</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>';
+            if (!empty($itens)) {
+                foreach ($itens as $item) {
+                    print '
+                                        <tr>
+                                            <td class="fw-semibold text-start">' . htmlspecialchars((string)$item['nome_produto'], ENT_QUOTES, 'UTF-8') . '</td>
+                                            <td>' . (!empty($item['nome_cor']) ? '<span class="sgha-ac-badge">' . htmlspecialchars((string)$item['nome_cor'], ENT_QUOTES, 'UTF-8') . '</span>' : '<span class="text-muted">—</span>') . '</td>
+                                            <td class="text-center">' . (!empty($item['largura']) ? number_format((float)$item['largura'], 2, ',', '.') : '—') . '</td>
+                                            <td class="text-center">' . number_format((float)$item['quantidade'], 2, ',', '.') . '</td>
+                                            <td class="text-end">R$ ' . number_format((float)$item['valor_unitario'], 2, ',', '.') . '</td>
+                                            <td class="text-end fw-semibold">R$ ' . number_format((float)$item['totalValor_produto'], 2, ',', '.') . '</td>
+                                        </tr>';
+                }
+            } else {
+                print '<tr><td colspan="6" class="text-center text-muted py-3">Nenhum item encontrado para este pedido.</td></tr>';
+            }
+
+            print '
+                                    </tbody>
+                                    <tfoot class="table-light">
+                                        <tr>
+                                            <td colspan="5" class="text-end text-muted small">Subtotal dos Itens</td>
+                                            <td class="text-end fw-semibold">R$ ' . number_format($subtotalItens, 2, ',', '.') . '</td>
+                                        </tr>
+                                        <tr>
+                                            <td colspan="5" class="text-end text-muted small">Frete</td>
+                                            <td class="text-end fw-semibold">R$ ' . number_format($valorFrete, 2, ',', '.') . '</td>
+                                        </tr>
+                                        <tr>
+                                            <td colspan="5" class="text-end fw-bold text-dark">Total Geral</td>
+                                            <td class="text-end fw-bold text-success">R$ ' . number_format($valorTotal, 2, ',', '.') . '</td>
+                                        </tr>
+                                    </tfoot>
+                                </table>
                             </div>
                         </div>
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>
+                        <a class="btn btn-outline-primary" href="index.php?acao=imprimir_pedido&numero_pedido=' . urlencode((string)$pedido['numero_pedido']) . '" target="_blank">
+                            <i class="bi bi-printer me-1"></i>Imprimir
+                        </a>
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>
                     </div>
                 </div>
             </div>
@@ -5001,16 +6137,16 @@ class Controller
             $itens   = $pedido['itens'];
             $valorFrete = isset($pedido['valor_frete']) ? $pedido['valor_frete'] : 0;
 
-            print '<div class="modal fade modal-alterar-pedido" id="' . $idModal . '" tabindex="-1" aria-labelledby="' . $idModal . '_label" aria-hidden="true">';
+            print '<div class="modal fade sgha-modal modal-alterar-pedido" id="' . $idModal . '" tabindex="-1" aria-labelledby="' . $idModal . '_label" aria-hidden="true">';
             print '   <div class="modal-dialog modal-xl modal-dialog-centered">';
             print '     <div class="modal-content">';
 
             // Cabeçalho
-            print '       <div class="modal-header bg-light">';
-            print '         <h5 class="modal-title fw-bold" id="' . $idModal . '_label">';
-            print '           <i class="bi bi-pencil-square me-2"></i> Alterar Pedido #' . htmlspecialchars($pedido['numero_pedido']);
+            print '       <div class="modal-header sgha-modal-header--edit">';
+            print '         <h5 class="modal-title" id="' . $idModal . '_label">';
+            print '           <i class="bi bi-pencil-square"></i> Alterar Pedido #' . htmlspecialchars($pedido['numero_pedido']);
             print '         </h5>';
-            print '         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>';
+            print '         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
             print '       </div>';
 
             // Corpo
@@ -5028,13 +6164,13 @@ class Controller
             // Cliente
             print '               <fieldset class="border rounded p-3 mb-4">';
             print '                 <legend class="float-none w-auto px-3 fw-semibold text-primary">Cliente</legend>';
-            print '                 <div class="mb-3 position-relative">';
+            print '                 <div class="mb-3 sgha-autocomplete-wrap">';
             print '                   <label for="cliente_pedido_' . htmlspecialchars($pedido['numero_pedido']) . '" class="form-label">Buscar Cliente</label>';
             print '                   <div class="input-group">';
             print '                     <span class="input-group-text"><i class="bi bi-search"></i></span>';
             print '                     <input type="text" class="form-control cliente-input" id="cliente_pedido_' . htmlspecialchars($pedido['numero_pedido']) . '" name="cliente_pedido" value="' . htmlspecialchars($pedido['nome_fantasia']) . '" placeholder="Nome fantasia, razão social ou CNPJ" autocomplete="off">';
             print '                   </div>';
-            print '                   <div id="resultado_busca_cliente_' . htmlspecialchars($pedido['numero_pedido']) . '" class="list-group position-absolute top-100 start-0 w-100 zindex-dropdown shadow" style="max-height:200px; overflow-y:auto;"></div>';
+            print '                   <div id="resultado_busca_cliente_' . htmlspecialchars($pedido['numero_pedido']) . '" class="list-group sgha-autocomplete-list"></div>';
             print '                   <input type="hidden" class="id-cliente" name="id_cliente" value="' . $pedido['id_cliente'] . '">';
             print '                 </div>';
             print '               </fieldset>';
@@ -5066,13 +6202,13 @@ class Controller
 
             // Busca produto
             print '                 <div class="row g-3 align-items-end mb-3">';
-            print '                   <div class="col-md-8 position-relative">';
+            print '                   <div class="col-md-8 sgha-autocomplete-wrap">';
             print '                     <label for="produto_pedido_' . htmlspecialchars($pedido['numero_pedido']) . '" class="form-label">Buscar Produto</label>';
             print '                     <div class="input-group">';
             print '                       <span class="input-group-text"><i class="bi bi-search"></i></span>';
             print '                       <input type="text" class="form-control produto-input" id="produto_pedido_' . htmlspecialchars($pedido['numero_pedido']) . '" name="produto_pedido" placeholder="Digite o nome, cor ou código do produto" autocomplete="off">';
             print '                     </div>';
-            print '                     <div id="resultado_busca_produto_' . htmlspecialchars($pedido['numero_pedido']) . '" class="list-group position-absolute top-100 start-0 w-100 zindex-dropdown shadow" style="max-height:200px; overflow-y:auto;"></div>';
+            print '                     <div id="resultado_busca_produto_' . htmlspecialchars($pedido['numero_pedido']) . '" class="list-group sgha-autocomplete-list"></div>';
             print '                   </div>';
             print '                   <div class="col-md-4">';
             print '                     <label for="quantidade_' . htmlspecialchars($pedido['numero_pedido']) . '" class="form-label">Quantidade</label>';
@@ -5149,28 +6285,16 @@ class Controller
     // modal de excluir pedido
     public function modalExcluirPedido($origem, $id_pedido, $numero_pedido, $nome_fantasia)
     {
-        print '<div class="modal fade" id="excluir_pedido' . $numero_pedido . '" tabindex="-1" aria-labelledby="excluirPedidoLabel" aria-hidden="true">';
-        print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content">';
-        print '<div class="modal-header">';
-        print '<h5 class="modal-title" id="excluirPedidoLabel">Excluir Pedido Nº ' . $numero_pedido . '</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>';
-        print '</div>';
-        print '<div class="modal-body">';
-        print 'Tem certeza que deseja excluir o pedido <strong>Nº ' . $numero_pedido . '</strong> do cliente <strong>' . htmlspecialchars($nome_fantasia) . '</strong>?';
-        print '</div>';
-        print '<form action="index.php" method="post">';
-        print '<div class="modal-footer">';
-        print '<input type="hidden" name="id_pedido" value="' . $id_pedido . '">';
-        print '<input type="hidden" name="origem" value="' . $origem . '">';
-        print '<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>';
-        print '<button type="submit" name="excluir_pedido" class="btn btn-danger">Excluir</button>';
-        print '</div>';
-        print '</form>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
-        print '</div>';
+        $numSeguro  = htmlspecialchars((string)$numero_pedido, ENT_QUOTES, 'UTF-8');
+        $nomeSeguro = htmlspecialchars($nome_fantasia, ENT_QUOTES, 'UTF-8');
+        $this->renderModalConfirmacaoExclusao(
+            'excluir_pedido' . $numero_pedido,
+            'excluirPedidoLabel' . $numero_pedido,
+            'Excluir Pedido Nº ' . $numero_pedido,
+            'Tem certeza que deseja excluir o pedido <strong>Nº ' . $numSeguro . '</strong> do cliente <strong>' . $nomeSeguro . '</strong>?',
+            ['id_pedido' => $id_pedido, 'origem' => $origem],
+            'excluir_pedido'
+        );
     }
 
     //metodo de excluir pedido
@@ -5181,26 +6305,26 @@ class Controller
 
         // Invocar o método da classe Pedido para excluir o pedido
         if ($objPedido->excluirPedido($id_pedido) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view
             if ($origem === 'pedido') {
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Pedido excluído com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view
             if ($origem === 'pedido') {
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao excluir Pedido");
@@ -5228,28 +6352,28 @@ class Controller
             $valor_frete,
             $itens
         ) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             if ($origem === 'pedido') {
                 // Incluir a view do pedido
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
                 // Incluir a view do pedido
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Pedido alterado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             if ($origem === 'pedido') {
                 // Incluir a view do pedido
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
                 // Incluir a view do pedido
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao alterar Pedido");
@@ -5258,24 +6382,28 @@ class Controller
     // modal de aprovar o pedido
     public function modalAprovarPedido($origem, $id_pedido, $numero_pedido, $nome_fantasia)
     {
-        print '<div class="modal fade" id="aprovar_pedido' . $numero_pedido . '" tabindex="-1" aria-labelledby="aprovarPedidoLabel" aria-hidden="true">';
+        $numSeguro = htmlspecialchars((string)$numero_pedido, ENT_QUOTES, 'UTF-8');
+        print '<div class="modal fade sgha-modal" id="aprovar_pedido' . $numSeguro . '" tabindex="-1" aria-labelledby="aprovarPedidoLabel' . $numSeguro . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content border-warning shadow">';
+        print '<div class="modal-content">';
         // Cabeçalho
-        print '<div class="modal-header bg-warning text-dark">';
-        print '<h5 class="modal-title fw-bold" id="aprovarPedidoLabel">';
-        print '<i class="bi bi-exclamation-triangle-fill me-2"></i>Confirmação de Aprovação';
+        print '<div class="modal-header sgha-modal-header--warning">';
+        print '<h5 class="modal-title" id="aprovarPedidoLabel' . $numSeguro . '">';
+        print '<i class="bi bi-exclamation-triangle-fill"></i> Confirmação de Aprovação';
         print '</h5>';
         print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
         // Corpo
         print '<div class="modal-body">';
-        print '<p class="mb-3 text-center">';
-        print '<strong>Você está prestes a aprovar o pedido <span class="text-danger">Nº ' . $numero_pedido . '</span></strong><br>';
+        print '<div class="sgha-confirm-box">';
+        print '<div class="sgha-confirm-icon bg-warning bg-opacity-10 text-warning"><i class="bi bi-check2-circle"></i></div>';
+        print '<p class="mb-3">';
+        print '<strong>Você está prestes a aprovar o pedido <span class="text-danger">Nº ' . $numSeguro . '</span></strong><br>';
         print 'do cliente <strong>' . htmlspecialchars($nome_fantasia) . '</strong>.';
         print '</p>';
-        print '<div class="alert alert-warning text-center" role="alert">';
+        print '<div class="alert alert-warning text-center mb-0 border-0" role="alert">';
         print '<i class="bi bi-info-circle-fill me-2"></i> Após a aprovação, os <strong>itens ou cliente não poderão mais ser alterados</strong>.';
+        print '</div>';
         print '</div>';
         print '</div>';
         // Rodapé com formulário
@@ -5301,14 +6429,14 @@ class Controller
         $objPedido = new Pedido();
         $resultado = $objPedido->aprovarPedido($id_pedido);
 
-        session_start();
+        if (session_status() === PHP_SESSION_NONE) { session_start(); }
         // Carregar o menu
         $menu = $this->menu();
 
         if ($origem === 'pedido') {
-            include_once 'view/pedido.php';
+            include_once 'View/pedido.php';
         } else {
-            include_once 'view/principal.php';
+            include_once 'View/principal.php';
         }
 
         // Exibir mensagem de acordo com resultado
@@ -5321,24 +6449,28 @@ class Controller
     // modal de cancelar o pedido
     public function modalCancelarPedido($origem, $id_pedido, $numero_pedido, $nome_fantasia)
     {
-        print '<div class="modal fade" id="cancelar_pedido' . $numero_pedido . '" tabindex="-1" aria-labelledby="cancelarPedidoLabel" aria-hidden="true">';
+        $numSeguro = htmlspecialchars((string)$numero_pedido, ENT_QUOTES, 'UTF-8');
+        print '<div class="modal fade sgha-modal" id="cancelar_pedido' . $numSeguro . '" tabindex="-1" aria-labelledby="cancelarPedidoLabel' . $numSeguro . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content border-danger shadow">';
+        print '<div class="modal-content">';
         // Cabeçalho
-        print '<div class="modal-header bg-danger text-white">';
-        print '<h5 class="modal-title fw-bold" id="cancelarPedidoLabel">';
-        print '<i class="bi bi-x-octagon-fill me-2"></i>Confirmação de Cancelamento';
+        print '<div class="modal-header sgha-modal-header--danger">';
+        print '<h5 class="modal-title" id="cancelarPedidoLabel' . $numSeguro . '">';
+        print '<i class="bi bi-x-octagon-fill"></i> Confirmação de Cancelamento';
         print '</h5>';
-        print '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>';
+        print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
         // Corpo
         print '<div class="modal-body">';
-        print '<p class="mb-3 text-center">';
-        print '<strong>Você está prestes a <span class="text-danger">cancelar</span> o pedido Nº <span class="text-danger">' . $numero_pedido . '</span></strong><br>';
+        print '<div class="sgha-confirm-box">';
+        print '<div class="sgha-confirm-icon bg-danger bg-opacity-10 text-danger"><i class="bi bi-x-octagon-fill"></i></div>';
+        print '<p class="mb-3">';
+        print '<strong>Você está prestes a <span class="text-danger">cancelar</span> o pedido Nº <span class="text-danger">' . $numSeguro . '</span></strong><br>';
         print 'do cliente <strong>' . htmlspecialchars($nome_fantasia) . '</strong>.';
         print '</p>';
-        print '<div class="alert alert-danger text-center" role="alert">';
+        print '<div class="alert alert-danger text-center mb-0 border-0" role="alert">';
         print '<i class="bi bi-info-circle-fill me-2"></i> Esta ação é <strong>irreversível</strong> e afetará o controle de estoque e relatórios.';
+        print '</div>';
         print '</div>';
         print '</div>';
 
@@ -5367,26 +6499,26 @@ class Controller
         $objPedido = new Pedido();
         // Invocar o método da classe Pedido para cancelar o pedido
         if ($objPedido->cancelarPedido($id_pedido, $status_pedido) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view
             if ($origem === 'pedido') {
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Pedido cancelado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view
             if ($origem === 'pedido') {
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao cancelar Pedido");
@@ -5395,26 +6527,30 @@ class Controller
     // modal finalizar pedido
     public function modalFinalizarPedido($origem, $id_pedido, $numero_pedido, $nome_fantasia)
     {
-        print '<div class="modal fade" id="finalizar_pedido' . $numero_pedido . '" tabindex="-1" aria-labelledby="finalizarPedidoLabel" aria-hidden="true">';
+        $numSeguro = htmlspecialchars((string)$numero_pedido, ENT_QUOTES, 'UTF-8');
+        print '<div class="modal fade sgha-modal" id="finalizar_pedido' . $numSeguro . '" tabindex="-1" aria-labelledby="finalizarPedidoLabel' . $numSeguro . '" aria-hidden="true">';
         print '<div class="modal-dialog modal-dialog-centered">';
-        print '<div class="modal-content border-success shadow">';
+        print '<div class="modal-content">';
 
         // Cabeçalho
-        print '<div class="modal-header bg-success text-white">';
-        print '<h5 class="modal-title fw-bold" id="finalizarPedidoLabel">';
-        print '<i class="bi bi-check-circle-fill me-2"></i>Confirmação de Finalização';
+        print '<div class="modal-header sgha-modal-header--success">';
+        print '<h5 class="modal-title" id="finalizarPedidoLabel' . $numSeguro . '">';
+        print '<i class="bi bi-check-circle-fill"></i> Confirmação de Finalização';
         print '</h5>';
         print '<button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>';
         print '</div>';
 
         // Corpo
         print '<div class="modal-body">';
-        print '<p class="mb-3 text-center">';
-        print '<strong>Você está prestes a finalizar o pedido <span class="text-success">Nº ' . $numero_pedido . '</span></strong><br>';
+        print '<div class="sgha-confirm-box">';
+        print '<div class="sgha-confirm-icon bg-success bg-opacity-10 text-success"><i class="bi bi-check-circle-fill"></i></div>';
+        print '<p class="mb-3">';
+        print '<strong>Você está prestes a finalizar o pedido <span class="text-success">Nº ' . $numSeguro . '</span></strong><br>';
         print 'do cliente <strong>' . htmlspecialchars($nome_fantasia) . '</strong>.';
         print '</p>';
-        print '<div class="alert alert-success text-center" role="alert">';
+        print '<div class="alert alert-success text-center mb-0 border-0" role="alert">';
         print '<i class="bi bi-info-circle-fill me-2"></i> Após a finalização, não será possível fazer alterações ou cancelar esse pedido.';
+        print '</div>';
         print '</div>';
         print '</div>';
 
@@ -5443,28 +6579,28 @@ class Controller
         $objPedido = new Pedido();
         // Invocar o método da classe Pedido para aprovar o pedido
         if ($objPedido->finalizarPedido($id_pedido, $status_pedido) == true) {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Incluir a view
             if ($origem === 'pedido') {
                 // Carregar o menu
                 $menu = $this->menu();
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
                 // Carregar o menu
                 $menu = $this->menu();
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de sucesso
             $this->mostrarMensagemSucesso("Pedido finalizado com sucesso");
         } else {
-            session_start();
+            if (session_status() === PHP_SESSION_NONE) { session_start(); }
             // Carregar o menu
             $menu = $this->menu();
             // Incluir a view
             if ($origem === 'pedido') {
-                include_once 'view/pedido.php';
+                include_once 'View/pedido.php';
             } else {
-                include_once 'view/principal.php';
+                include_once 'View/principal.php';
             }
             // Exibir mensagem de erro
             $this->mostrarMensagemErro("Erro ao finalizar Pedido");
@@ -5479,19 +6615,14 @@ class Controller
     public function faturamento_Mensal($ano_faturamento, $mes_faturamento)
     {
         $objPedido = new Pedido();
-        $objPedido->faturamentoMensal($ano_faturamento, $mes_faturamento);
-        if ($objPedido->faturamentoMensal($ano_faturamento, $mes_faturamento) == true) {
-            $meses_faturamento = $objPedido->faturamentoMensal($ano_faturamento, $mes_faturamento);
+        $meses_faturamento = $objPedido->faturamentoMensal($ano_faturamento, $mes_faturamento);
+        if (!empty($meses_faturamento)) {
             $mes_filtro = $mes_faturamento;
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
             $this->mostrarMensagemErro("Nenhum faturamento encontrado nesse periodo!");
         }
     }
@@ -5583,19 +6714,14 @@ class Controller
     public function produtos_MaisVendidos($limite)
     {
         $objPedido = new Pedido();
-        $objPedido->produtosMaisVendidos($limite);
-        if ($objPedido->produtosMaisVendidos($limite) == true) {
-            $produtosMaisVendidos = $objPedido->produtosMaisVendidos($limite);
-            // menu
+        $produtosMaisVendidos = $objPedido->produtosMaisVendidos($limite);
+        if (!empty($produtosMaisVendidos)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar produtos mais vendidos!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum produto vendido encontrado!");
         }
     }
     // tabela de produtos mais vendidos
@@ -5639,20 +6765,14 @@ class Controller
     public function pedidos_Mes($ano_referencia, $mes_referencia)
     {
         $objPedido = new Pedido();
-        $objPedido->pedidosPorMes($ano_referencia, $mes_referencia);
-        if ($objPedido->pedidosPorMes($ano_referencia, $mes_referencia) == true) {
-            $dadosPedidos = $objPedido->pedidosPorMes($ano_referencia, $mes_referencia);
-            $mes_referencia;
-            // menu
+        $dadosPedidos = $objPedido->pedidosPorMes($ano_referencia, $mes_referencia);
+        if (!empty($dadosPedidos)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro: No ano base digitado nao foi finalizado nenhum pedido!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Erro: No ano base digitado não foi encontrado nenhum pedido!");
         }
     }
     //tabela de quantidade de pedidos por mes
@@ -5743,19 +6863,14 @@ class Controller
     public function qtd_PedidoFormaPagamento()
     {
         $objPedido = new Pedido();
-        $objPedido->formasPagamentoMaisUsadas();
-        if ($objPedido->formasPagamentoMaisUsadas() == true) {
-            $qtd_pedidos_forma_pagamento = $objPedido->formasPagamentoMaisUsadas();
-            // menu
+        $qtd_pedidos_forma_pagamento = $objPedido->formasPagamentoMaisUsadas();
+        if (!empty($qtd_pedidos_forma_pagamento)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar quantidade de pedidos por forma de pagamento!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum pedido por forma de pagamento encontrado!");
         }
     }
     // tabela de quantidade de pedidos por forma de pagamento
@@ -5799,19 +6914,14 @@ class Controller
     public function clientes_MaisCompraram($ano_referencia, $mes_referencia, $limite)
     {
         $objPedido = new Pedido();
-        $objPedido->clientesQueMaisCompraram($ano_referencia, $mes_referencia, $limite);
-        if ($objPedido->clientesQueMaisCompraram($ano_referencia, $mes_referencia, $limite) == true) {
-            $clientes_mais_compram = $objPedido->clientesQueMaisCompraram($ano_referencia, $mes_referencia, $limite);
-            // menu
+        $clientes_mais_compram = $objPedido->clientesQueMaisCompraram($ano_referencia, $mes_referencia, $limite);
+        if (!empty($clientes_mais_compram)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar clientes que mais compraram!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum cliente encontrado para o período informado!");
         }
     }
     // tabela de clientes que mais compraram
@@ -5832,9 +6942,9 @@ class Controller
         print '</thead><tbody>';
 
         foreach ($clientes_mais_compram as $clientes) {
-            $nome = ($clientes->nome_fantasia);
-            $totalPedidos = $clientes->total_pedidos;
-            $totalComprado = ($clientes->total_comprado);
+            $nome = htmlspecialchars($clientes->nome_fantasia ?? '', ENT_QUOTES, 'UTF-8');
+            $totalPedidos = (int)$clientes->total_pedidos;
+            $totalComprado = number_format((float)$clientes->total_comprado, 2, ',', '.');
             print '<tr>';
             print "<td>$nome</td>";
             print "<td>$totalPedidos</td>";
@@ -5848,20 +6958,15 @@ class Controller
     public function pedidos_Cliente($id_cliente)
     {
         $objPedido = new Pedido();
-        $objPedido->resumoPedidosPorCliente();
+        $resumoPedidosCliente = $objPedido->resumoPedidosPorCliente($id_cliente);
 
-        if ($objPedido->resumoPedidosPorCliente($id_cliente) == true) {
-            $resumoPedidosCliente = $objPedido->resumoPedidosPorCliente($id_cliente);
-            // menu
+        if (!empty($resumoPedidosCliente)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar os pedidos desse cliente!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum pedido encontrado para esse cliente!");
         }
     }
     // tabela de resumo de pedidos por cliente
@@ -5904,19 +7009,14 @@ class Controller
     public function pedidos_Status($status, $data_inicio, $data_fim)
     {
         $objPedido = new Pedido();
-        $objPedido->pedidosPorStatus($status, $data_inicio, $data_fim);
-        if ($objPedido->pedidosPorStatus($status, $data_inicio, $data_fim) == true) {
-            $pedidosPorStatus = $objPedido->pedidosPorStatus($status, $data_inicio, $data_fim);
-            // menu
+        $pedidosPorStatus = $objPedido->pedidosPorStatus($status, $data_inicio, $data_fim);
+        if (!empty($pedidosPorStatus)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar pedidos por status!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum pedido encontrado para o status/período informado!");
         }
     }
     // Tabela de pedidos por status
@@ -5941,22 +7041,22 @@ class Controller
         $totalGeralPedidos = 0;
         $valorGeral = 0;
         foreach ($pedidosPorStatus as $item) {
-
-            print '<td>' . htmlspecialchars($item->status_pedido) . '</td>';
-            print '<td>' . $item->total_pedidos . '</td>';
-            print '<td>' . number_format($item->valor_total, 2, ',', '.') . '</td>';
+            print '<tr>';
+            print '<td>' . htmlspecialchars($item->status_pedido ?? '', ENT_QUOTES, 'UTF-8') . '</td>';
+            print '<td>' . (int)$item->total_pedidos . '</td>';
+            print '<td>R$ ' . number_format((float)$item->valor_total, 2, ',', '.') . '</td>';
             print '</tr>';
-            $totalGeralPedidos += $item->total_pedidos;
-            $valorGeral += $item->valor_total;
+            $totalGeralPedidos += (int)$item->total_pedidos;
+            $valorGeral += (float)$item->valor_total;
         }
+        print '</tbody>';
         print '<tfoot class="table-light fw-bold">';
         print '<tr>';
         print '<td colspan="1">Total Geral</td>';
         print '<td>' . $totalGeralPedidos . '</td>';
-        print '<td>' . number_format($valorGeral, 2, ',', '.') . '</td>';
+        print '<td>R$ ' . number_format($valorGeral, 2, ',', '.') . '</td>';
         print '</tr>';
         print '</tfoot>';
-        print '</tbody>';
         print '</table>';
         print '</div>';
     }
@@ -5964,19 +7064,14 @@ class Controller
     public function pedidos_MaiorValor($limite)
     {
         $objPedido = new Pedido();
-        $objPedido->pedidosMaiorValor($limite);
-        if ($objPedido->pedidosMaiorValor($limite) == true) {
-            $pedidosMaiorValor = $objPedido->pedidosMaiorValor($limite);
-            // menu
+        $pedidosMaiorValor = $objPedido->pedidosMaiorValor($limite);
+        if (!empty($pedidosMaiorValor)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar pedidos com maior valor!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum pedido encontrado!");
         }
     }
     // tabela de pedidos com maior valor
@@ -6015,19 +7110,14 @@ class Controller
     public function produtos_NuncaVendidos()
     {
         $objPedido = new Pedido();
-        $objPedido->produtosNuncaVendidos();
-        if ($objPedido->produtosNuncaVendidos() == true) {
-            $produtosNaoVendidos = $objPedido->produtosNuncaVendidos();
-            // menu
+        $produtosNaoVendidos = $objPedido->produtosNuncaVendidos();
+        if (!empty($produtosNaoVendidos)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao consultar produtos nunca vendidos!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum produto sem vendas encontrado!");
         }
     }
     // tabela de produtos que nunca foram vendidos
@@ -6064,19 +7154,14 @@ class Controller
     public function pedidos_Recentes($dias)
     {
         $objPedido = new Pedido();
-        $objPedido->pedidosRecentes();
-        if ($objPedido->pedidosRecentes($dias) == true) {
-            $pedidosRecentes = $objPedido->pedidosRecentes($dias);
-            // menu
+        $pedidosRecentes = $objPedido->pedidosRecentes($dias);
+        if (!empty($pedidosRecentes)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro, nenhum pedido recente encontrado!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum pedido recente encontrado!");
         }
     }
     // tabela de pedidos recentes
@@ -6114,18 +7199,13 @@ class Controller
     public function variacaoVenda_Produto($id_produto, $ano_faturamento)
     {
         $objPedido = new Pedido();
-        $objPedido->variacaoVendasPorProduto($id_produto, $ano_faturamento);
-        if ($objPedido->variacaoVendasPorProduto($id_produto, $ano_faturamento) == true) {
-            $variacao_vendas = $objPedido->variacaoVendasPorProduto($id_produto, $ano_faturamento);
-            // menu
+        $variacao_vendas = $objPedido->variacaoVendasPorProduto($id_produto, $ano_faturamento);
+        if (!empty($variacao_vendas)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
             $this->mostrarMensagemErro("Erro ao buscar variação de vendas por produto");
         }
     }
@@ -6178,19 +7258,14 @@ class Controller
     public function lucro_Mensal($ano, $mes)
     {
         $objPedido = new Pedido();
-        $objPedido->lucroBrutoMensal($ano, $mes);
-        if ($objPedido->lucroBrutoMensal($ano, $mes) == true) {
-            $dadosLucroMensal = $objPedido->lucroBrutoMensal($ano, $mes);
-            // menu
+        $dadosLucroMensal = $objPedido->lucroBrutoMensal($ano, $mes);
+        if (!empty($dadosLucroMensal)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao buscar Lucro de vendas por mês");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum dado de lucro encontrado para o período informado");
         }
     }
     // Tabela de Lucro Mensal Bruto
@@ -6247,19 +7322,14 @@ class Controller
     public function produtosBaixo_estoque($limite)
     {
         $objProduto = new Produto();
-        $objProduto->produtosComBaixoEstoque($limite);
-        if ($objProduto->produtosComBaixoEstoque($limite) == true) {
-            $estoqueBaixoProduto = $objProduto->produtosComBaixoEstoque($limite);
-            // menu
+        $estoqueBaixoProduto = $objProduto->produtosComBaixoEstoque($limite);
+        if (!empty($estoqueBaixoProduto)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao buscar produtos com baixo estoque!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum produto com baixo estoque encontrado!");
         }
     }
     // tabela de pedidos com baixo estoque
@@ -6296,19 +7366,14 @@ class Controller
     public function custoTotal_PorProduto($id_produto)
     {
         $objProduto = new Produto();
-        $objProduto->custoTotalPorProduto();
-        if ($objProduto->custoTotalPorProduto($id_produto) == true) {
-            $custoTotal_Produto = $objProduto->custoTotalPorProduto($id_produto);
-            // menu
+        $custoTotal_Produto = $objProduto->custoTotalPorProduto($id_produto);
+        if (!empty($custoTotal_Produto)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao buscar produtos e seus custos!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum dado de custo encontrado para o produto informado!");
         }
     }
     public function tabelaCustoTotalPorProduto($custoTotal_Produto)
@@ -6403,23 +7468,18 @@ class Controller
 
         print '</tbody></table></div>';
     }
-    // metodo de Custo Total por Produto
+    // metodo de Produtos por Fornecedor
     public function produto_Fornecedor($id_fornecedor)
     {
         $objProduto = new Produto();
-        $objProduto->listarProdutosPorFornecedor($id_fornecedor);
-        if ($objProduto->listarProdutosPorFornecedor($id_fornecedor) == true) {
-            $produtos = $objProduto->listarProdutosPorFornecedor($id_fornecedor);
-            // menu
+        $produtos = $objProduto->listarProdutosPorFornecedor($id_fornecedor);
+        if (!empty($produtos)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao lista produtos por fornecedor!");
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum produto encontrado para este fornecedor!");
         }
     }
     public function tabelaProdutosPorFornecedor($produtos)
@@ -6468,19 +7528,14 @@ class Controller
     public function produto_Margem($limitePercentual, $id_produto)
     {
         $objProduto = new Produto();
-        $objProduto->produtosMargem($limitePercentual, $id_produto);
-        if ($objProduto->produtosMargem($limitePercentual, $id_produto) == true) {
-            $produtosMargem = $objProduto->produtosMargem($limitePercentual, $id_produto);
-            // menu
+        $produtosMargem = $objProduto->produtosMargem($limitePercentual, $id_produto);
+        if (!empty($produtosMargem)) {
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
+            include_once 'View/relatorios.php';
         } else {
-            // menu
             $menu = $this->menu();
-            // view
-            include_once 'view/relatorios.php';
-            $this->mostrarMensagemErro("Erro ao buscar produtos e suas margens!");;
+            include_once 'View/relatorios.php';
+            $this->mostrarMensagemErro("Nenhum produto encontrado com a margem informada!");
         }
     }
     // tabela de produtos com baixa margem
@@ -6525,6 +7580,9 @@ class Controller
     {
         $objProduto = new Produto();
         $produtos = $objProduto->produtosAbaixoDoMinimo();
+        if (!is_array($produtos)) {
+            $produtos = [];
+        }
         // Cabeçalho da seção
         print "
         <li class='dropdown-item text-center fw-bold text-warning bg-light'>
@@ -6559,7 +7617,7 @@ class Controller
         $objPedido = new Pedido();
         $resultado = $objPedido->pedidosPendentesOuAguardando();
 
-        $temPedidos = !empty($resultado['lista']);
+        $listaPedidos = (is_array($resultado) && !empty($resultado['lista'])) ? $resultado['lista'] : [];
         // Cabeçalho
         print "
         <li class='dropdown-item text-center fw-bold text-warning bg-light'>
@@ -6570,7 +7628,7 @@ class Controller
 
         // Agrupar pedidos por status
         $agrupados = [];
-        foreach ($resultado['lista'] as $pedido) {
+        foreach ($listaPedidos as $pedido) {
             $status = $pedido['status_pedido'];
             $agrupados[$status][] = $pedido;
         }
@@ -6603,6 +7661,58 @@ class Controller
         }
     }
 
+    /**
+     * Endpoint combinado de notificações: retorna estoque baixo e pedidos em espera
+     * em uma única requisição HTTP JSON com dados estruturados para exibição
+     * adaptativa (resumo + paginação interna no dropdown sem quebrar o layout).
+     */
+    public function buscarNotificacoesCombinadas()
+    {
+        $objProduto = new Produto();
+        $produtos = $objProduto->produtosAbaixoDoMinimo();
+        if (!is_array($produtos)) {
+            $produtos = [];
+        }
+
+        $objPedido = new Pedido();
+        $resPedidos = $objPedido->pedidosPendentesOuAguardando();
+        $listaPedidos = (is_array($resPedidos) && !empty($resPedidos['lista'])) ? $resPedidos['lista'] : [];
+        $contagemPedidos = (is_array($resPedidos) && !empty($resPedidos['contagem']))
+            ? $resPedidos['contagem']
+            : ['Pendente' => 0, 'Aguardando Pagamento' => 0];
+
+        header('Content-Type: application/json; charset=utf-8');
+        print json_encode([
+            'produtos' => array_map(function ($p) {
+                return [
+                    'id_produto'        => (int)($p['id_produto'] ?? 0),
+                    'nome_produto'      => (string)($p['nome_produto'] ?? ''),
+                    'quantidade'        => (float)($p['quantidade'] ?? 0),
+                    'quantidade_minima' => (float)($p['quantidade_minima'] ?? 0),
+                ];
+            }, $produtos),
+            'pedidos' => [
+                'lista' => array_map(function ($ped) {
+                    return [
+                        'numero_pedido' => (string)($ped['numero_pedido'] ?? ''),
+                        'nome_cliente'  => (string)($ped['nome_cliente'] ?? ''),
+                        'status_pedido' => (string)($ped['status_pedido'] ?? ''),
+                    ];
+                }, $listaPedidos),
+                'contagem' => [
+                    'Pendente'             => (int)($contagemPedidos['Pendente'] ?? 0),
+                    'Aguardando Pagamento' => (int)($contagemPedidos['Aguardando Pagamento'] ?? 0),
+                ],
+            ],
+            'totais' => [
+                'produtos' => count($produtos),
+                'pedidos'  => count($listaPedidos),
+                'geral'    => count($produtos) + count($listaPedidos),
+            ],
+        ]);
+        exit;
+    }
+
 
     //  AUDITORIA DO SISTEMA
 
@@ -6624,10 +7734,10 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao consultar o histórico de auditorias dos ultimos 7 dias!");
         }
     }
@@ -6644,11 +7754,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao consultar o histórico de auditorias para este usuário!");
         }
     }
@@ -6665,11 +7775,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao consultar o histórico de auditorias por ação!");
         }
     }
@@ -6687,11 +7797,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao consultar o histórico de auditorias por período!");
         }
     }
@@ -6709,11 +7819,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao realizar a consulta combinada de usuario e ação!");
         }
     }
@@ -6732,11 +7842,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao realizar a consulta combinada!");
         }
     }
@@ -6756,11 +7866,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao realizar a consulta combinada de usuario e periodo!");
         }
     }
@@ -6781,11 +7891,11 @@ class Controller
             $eventosAgrupados = $this->agruparEventosPorAcaoLogica($eventosIndividuais);
             $dadosParaView = $eventosAgrupados;
             $menu = $this->menu();
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
         } else {
             $menu = $this->menu();
             $dadosParaView = [];
-            include_once 'view/auditoria.php';
+            include_once 'View/auditoria.php';
             $this->mostrarMensagemErro("Erro ao realizar a consulta combinada de usuario, ação e periodo!");
         }
     }
@@ -6998,21 +8108,26 @@ class Controller
                 <tbody>
         HTML;
 
-        foreach ($gruposDeEventos as $grupo) {
+        $limiteAuditoria = self::LIMITE_PAGINA_CONSULTA;
+        $totalGrupos = count($gruposDeEventos);
+
+        foreach ($gruposDeEventos as $indiceGrupo => $grupo) {
             $eventoPrincipal = $this->identificarEventoPrincipalDoGrupo($grupo);
             $infoAcao = $this->obterInfoAcao($eventoPrincipal['acao']);
             $idModal = 'modal_grupo_' . ($grupoIdCounter++);
             $classeLinha = 'tr-' . strtolower($eventoPrincipal['acao']);
+            $classeOculta = ($indiceGrupo >= $limiteAuditoria) ? ' d-none sgha-auditoria-extra' : '';
 
             // ===== LÓGICA PARA REMOVER A REDUNDÂNCIA =====
-            $registroPrincipal = htmlspecialchars($eventoPrincipal['nome_registro_principal']);
+            $registroPrincipal = htmlspecialchars($eventoPrincipal['nome_registro_principal'] ?? ('ID #' . ($eventoPrincipal['id_registro'] ?? '')), ENT_QUOTES, 'UTF-8');
+            $nomeUsuarioSeguro = htmlspecialchars($eventoPrincipal['nome_usuario'] ?? 'Usuário Excluído', ENT_QUOTES, 'UTF-8');
             $area = $this->traduzirNomeTabela($eventoPrincipal['tabela']);
 
             // Remove o nome da área do título principal, se já estiver lá (Ex: "Pedido: 000001" vira "000001")
             $nomeDoRegistro = str_ireplace($area . ': ', '', $registroPrincipal);
 
             $html .= <<<HTML
-                <tr class="{$classeLinha}">
+                <tr class="{$classeLinha}{$classeOculta}">
                     <td>
                         <span class="badge {$infoAcao['classe_css']} fs-6">
                             <i class="bi {$infoAcao['icone']} me-1"></i> {$infoAcao['nome']}
@@ -7025,7 +8140,7 @@ class Controller
                     </td>
 
                     <td>
-                        {$eventoPrincipal['nome_usuario']}
+                        {$nomeUsuarioSeguro}
                     </td>
                     <td>
                         {$this->formatarValor('data_hora',$eventoPrincipal['data_hora'])}
@@ -7042,6 +8157,14 @@ class Controller
         }
 
         $html .= '</tbody></table></div>';
+        if ($totalGrupos > $limiteAuditoria) {
+            $restantesAud = $totalGrupos - $limiteAuditoria;
+            $proximoAud = min($limiteAuditoria, $restantesAud);
+            $html .= '<div class="sgha-load-more-bar" data-sgha-auditoria-paginacao="1">'
+                . '<div class="sgha-load-more-info">Exibindo <strong class="sgha-load-more-count">' . $limiteAuditoria . '</strong> de <strong>' . $totalGrupos . '</strong> eventos</div>'
+                . '<button type="button" class="btn btn-outline-primary btn-sm px-4 sgha-btn-carregar-mais-local" data-lote="' . $limiteAuditoria . '" data-total="' . $totalGrupos . '">'
+                . '<i class="bi bi-arrow-down-circle me-1"></i>Carregar mais (+' . $proximoAud . ')</button></div>';
+        }
         echo $html . $modals;
     }
     // =======================================================
@@ -7052,29 +8175,31 @@ class Controller
         $eventoPrincipal = $this->identificarEventoPrincipalDoGrupo($grupo);
         $infoAcao = $this->obterInfoAcao($eventoPrincipal['acao']);
         $corpoDoModal = $this->renderizarDetalhesDoGrupo($grupo);
+        $registroSeguro = htmlspecialchars($eventoPrincipal['nome_registro_principal'] ?? ('ID #' . ($eventoPrincipal['id_registro'] ?? '')), ENT_QUOTES, 'UTF-8');
+        $usuarioSeguro = htmlspecialchars($eventoPrincipal['nome_usuario'] ?? 'Usuário Excluído', ENT_QUOTES, 'UTF-8');
 
         $modal = <<<HTML
-            <div class="modal fade" id="{$idModal}" tabindex="-1" aria-hidden="true">
+            <div class="modal fade sgha-modal" id="{$idModal}" tabindex="-1" aria-labelledby="{$idModal}_label" aria-hidden="true">
                 <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
                     <div class="modal-content">
                         <div class="modal-header {$infoAcao['classe_css']} text-white">
-                            <h5 class="modal-title"><i class="bi {$infoAcao['icone']} me-2"></i> Detalhes da Ação</h5>
-                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                            <h5 class="modal-title" id="{$idModal}_label"><i class="bi {$infoAcao['icone']}"></i> Detalhes da Ação</h5>
+                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Fechar"></button>
                         </div>
-                        <div class="modal-body p-4 bg-light">
-                            <div class="summary-card mb-4">
+                        <div class="modal-body p-4">
+                            <div class="sgha-detail-card mb-4">
                                 <p class="mb-1">
                                     <span class="badge {$infoAcao['classe_css']}">{$infoAcao['nome']}</span>
-                                    em <strong>{$eventoPrincipal['nome_registro_principal']}</strong>
+                                    em <strong>{$registroSeguro}</strong>
                                 </p>
                                 <p class="small text-muted mb-0">
-                                    Realizado por <strong>{$eventoPrincipal['nome_usuario']}</strong> em {$this->formatarValor('data_hora',$eventoPrincipal['data_hora'])}.
+                                    Realizado por <strong>{$usuarioSeguro}</strong> em {$this->formatarValor('data_hora',$eventoPrincipal['data_hora'])}.
                                 </p>
                             </div>
                             {$corpoDoModal}
                         </div>
                         <div class="modal-footer">
-                            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fechar</button>
+                            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle me-1"></i>Fechar</button>
                         </div>
                     </div>
                 </div>
@@ -7162,40 +8287,75 @@ class Controller
         return $map[$acao] ?? ['nome' => $acao, 'classe_css' => 'bg-secondary', 'icone' => 'bi-question-circle-fill'];
     }
 
-    //  Charts
+    // Charts do Dashboard: exibe sempre o ano vigente por padrão; anos anteriores são carregados ao selecionar no filtro
     public function dashboardDados()
     {
-        // Instancia o Model
         $objPedido = new Pedido();
 
-        // --- PARÂMETROS BÁSICOS ---
-        $anoAtual = date('Y');
+        $anoAtual = (int)date('Y');
+        $anosDisponiveis = $objPedido->listarAnosDisponiveisDashboard();
+        $anoSelecionado = (!empty($_POST['ano']) && (int)$_POST['ano'] >= 2000 && (int)$_POST['ano'] <= $anoAtual + 1)
+            ? (int)$_POST['ano']
+            : $anoAtual;
 
-        // --- 1. Faturamento Mensal ---
-        $faturamentoMensal = $objPedido->faturamentoMensal($anoAtual,);
-        // --- 2. Formas de Pagamento Mais Usadas ---
-        $formasPagamento = $objPedido->formasPagamentoMaisUsadas();
-        // --- 3. Produtos mais vendidos (opcional para um top 5 no dashboard) ---
-        $produtosMaisVendidos = $objPedido->produtosMaisVendidos(5);
-        // --- 4 Pedidos Recentes
-        $pedidosRecentes = $objPedido->pedidosRecentes(7);
-        // --- 5 Clientes que mais compram
-        $clientesQueMaisCompram = $objPedido->clientesQueMaisCompraram($anoAtual, null, 5);
-        // --- 6 Pedidos por mês (para linha do tempo anual) ---
-        $pedidosPorMes = $objPedido->pedidosPorMes(date('Y'));
+        // 1. KPIs consolidados do ano selecionado
+        $kpis = $objPedido->resumoKpisDashboard($anoSelecionado);
 
-        // --- MONTA O RETORNO JSON ---
-        // O Google Charts pode consumir esse formato diretamente via AJAX
+        // 2. Pedidos por mês + Faturamento Mensal (agregação anual única)
+        $pedidosPorMes = $objPedido->pedidosPorMes($anoSelecionado) ?: [];
+        $faturamentoMensal = $pedidosPorMes;
+
+        // 3. Faturamento vs. Lucro Bruto Mensal
+        $faturamentoELucro = $objPedido->faturamentoELucroMensal($anoSelecionado);
+
+        // 4. Distribuição por Status dos Pedidos no ano selecionado
+        $statusPedidos = $objPedido->distribuicaoStatusPedidos($anoSelecionado);
+
+        // 5. Estoque Atual por Tipo de Produto (posição atual em tempo real)
+        $estoquePorTipo = $objPedido->estoquePorTipoProduto(8);
+
+        // 6. Formas de Pagamento Mais Usadas no ano selecionado (Top 6 + Outras)
+        $formasBrutas = $objPedido->formasPagamentoMaisUsadas($anoSelecionado) ?: [];
+        $formasPagamento = [];
+        $somaOutras = 0;
+        foreach ($formasBrutas as $idx => $fp) {
+            if ($idx < 6) {
+                $formasPagamento[] = $fp;
+            } else {
+                $somaOutras += (int)($fp->quantidade ?? 0);
+            }
+        }
+        if ($somaOutras > 0) {
+            $formasPagamento[] = (object)['descricao' => 'Outras', 'quantidade' => $somaOutras];
+        }
+
+        // 7. Produtos mais vendidos no ano selecionado (Top 6)
+        $produtosMaisVendidos = $objPedido->produtosMaisVendidos(6, $anoSelecionado) ?: [];
+
+        // 8. Evolução Recente de Pedidos (últimos 7 dias no ano vigente, ou últimos 10 dias ativos do ano selecionado)
+        $recentesRes = $objPedido->pedidosRecentesDashboard(7, $anoSelecionado);
+
+        // 9. Clientes que mais compraram no ano selecionado (Top 6)
+        $clientesQueMaisCompram = $objPedido->clientesQueMaisCompraram($anoSelecionado, null, 6) ?: [];
+
         $dados = [
-            'faturamentoMensal'        => $faturamentoMensal,
+            'anoAtual'                  => $anoAtual,
+            'anoReferencia'             => $anoSelecionado,
+            'anosDisponiveis'           => $anosDisponiveis,
+            'kpis'                      => $kpis,
+            'faturamentoMensal'         => $faturamentoMensal,
+            'faturamentoELucroMensal'   => $faturamentoELucro,
+            'statusPedidos'             => $statusPedidos,
+            'estoquePorTipo'            => $estoquePorTipo,
             'formasPagamentoMaisUsadas' => $formasPagamento,
-            'produtosMaisVendidos'     => $produtosMaisVendidos,
-            'pedidosRecentes'          => $pedidosRecentes,
-            'clientesQueMaisCompram'   => $clientesQueMaisCompram,
-            'pedidosPorMes'            => $pedidosPorMes
+            'produtosMaisVendidos'      => $produtosMaisVendidos,
+            'pedidosRecentes'           => $recentesRes['dados'],
+            'pedidosRecentesHistorico'  => $recentesRes['historico'],
+            'clientesQueMaisCompram'    => $clientesQueMaisCompram,
+            'pedidosPorMes'             => $pedidosPorMes,
         ];
 
-        header('Content-Type: application/json');
+        header('Content-Type: application/json; charset=utf-8');
         print json_encode($dados);
         exit;
     }
