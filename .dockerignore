@@ -1,0 +1,10 @@
+.git
+.gitignore
+.vscode
+.env
+.env.*
+!.env.example
+vendor
+docker/mysql
+*.log
+backup_*.sql

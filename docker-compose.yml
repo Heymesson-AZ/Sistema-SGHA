@@ -1,0 +1,84 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sgha_app
+    ports:
+      - "${APP_PORT:-8080}:80"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      RECAPTCHA_ENABLED: ${RECAPTCHA_ENABLED:-false}
+      TZ: America/Sao_Paulo
+      DB_HOST: db
+      DB_NAME: ${DOCKER_DB_NAME:-db_sgha}
+      DB_USER: ${DOCKER_DB_USER:-db_sgha}
+      DB_PASS: ${DOCKER_DB_PASS:-sgha_pass}
+    volumes:
+      - .:/var/www/html
+      - sgha_vendor:/var/www/html/vendor
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/login.php') !== false ? 0 : 1);"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - sgha_network
+    restart: unless-stopped
+
+  db:
+    image: mysql:8.0
+    container_name: sgha_db
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-time-zone=-03:00
+    ports:
+      - "${DB_PORT:-3307}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DOCKER_DB_ROOT_PASSWORD:-sgha_root}
+      MYSQL_DATABASE: ${DOCKER_DB_NAME:-db_sgha}
+      MYSQL_USER: ${DOCKER_DB_USER:-db_sgha}
+      MYSQL_PASSWORD: ${DOCKER_DB_PASS:-sgha_pass}
+      TZ: America/Sao_Paulo
+    volumes:
+      - sgha_mysql_data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - sgha_network
+    restart: unless-stopped
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    container_name: sgha_phpmyadmin
+    ports:
+      - "${PMA_PORT:-8081}:80"
+    environment:
+      PMA_HOST: db
+      PMA_PORT: 3306
+      UPLOAD_LIMIT: 64M
+      TZ: America/Sao_Paulo
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - sgha_network
+    restart: unless-stopped
+
+networks:
+  sgha_network:
+    driver: bridge
+
+volumes:
+  sgha_mysql_data:
+  sgha_vendor:
