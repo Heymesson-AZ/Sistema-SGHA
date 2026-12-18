@@ -434,6 +434,18 @@ if ($dbDisponivel) {
         "limparConsultaAtiva('pedido') limpa a consulta salva e oculta a tabela"
     );
 
+    // Simula mudança de página via redirecionar(): deve limpar consultas persistidas de páginas anteriores
+    $_SESSION['sgha_ultima_consulta']['pedido'] = [
+        'tipo' => 'pedido', 'filtros' => [], 'limite' => 20, 'origem' => 'pedido',
+    ];
+    ob_start();
+    $controller->redirecionar('sobre');
+    ob_end_clean();
+    afirmar(
+        empty($_SESSION['sgha_ultima_consulta']),
+        "redirecionar() limpa automaticamente consultas persistidas ao mudar de página"
+    );
+
     // Valida restauração em cliente, produto e usuário também
     $_SESSION['sgha_ultima_consulta']['cliente'] = [
         'tipo' => 'cliente', 'filtros' => ['nome_fantasia' => '', 'razao_social' => '', 'cnpj_cliente' => ''], 'limite' => 20, 'origem' => '',
