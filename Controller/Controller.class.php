@@ -179,6 +179,17 @@ class Controller
     }
 
     /**
+     * Limpa todas as consultas ativas salvas na sessão (usado ao mudar de página pelo menu/navegação).
+     */
+    public function limparTodasConsultasAtivas(): void
+    {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            @session_start();
+        }
+        unset($_SESSION['sgha_ultima_consulta']);
+    }
+
+    /**
      * Atualiza na sessão a quantidade de registros já exibidos após clicar em "Carregar mais",
      * preservando a paginação expandida caso o usuário execute ações na tabela.
      */
@@ -219,11 +230,14 @@ class Controller
                 @session_start();
             }
             $pagina = $this->obterPaginaConsulta($tipo, $origem);
-            $_SESSION['sgha_ultima_consulta'][$pagina] = [
-                'tipo'    => $tipo,
-                'filtros' => $filtros,
-                'limite'  => max(self::LIMITE_PAGINA_CONSULTA, min(200, $carregados)),
-                'origem'  => $origem,
+            // Mantém apenas a consulta da página atual ativa na sessão
+            $_SESSION['sgha_ultima_consulta'] = [
+                $pagina => [
+                    'tipo'    => $tipo,
+                    'filtros' => $filtros,
+                    'limite'  => max(self::LIMITE_PAGINA_CONSULTA, min(200, $carregados)),
+                    'origem'  => $origem,
+                ],
             ];
         }
     }
@@ -696,7 +710,7 @@ class Controller
     // metodo de redirecionar paginas no sistema
     public function redirecionar($pagina)
     {
-        if (session_status() === PHP_SESSION_NONE) {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
             session_start();
         }
 
@@ -715,6 +729,9 @@ class Controller
         if (!in_array($pagina, $paginasPermitidas, true)) {
             $pagina = 'principal';
         }
+
+        // Ao navegar para outra página (ou recarregar pelo menu), limpa consultas persistidas de páginas anteriores
+        $this->limparTodasConsultasAtivas();
 
         // Controle de acesso por perfil (além da ocultação no menu)
         $paginasAdmin = ['usuario', 'pedido', 'relatorios'];

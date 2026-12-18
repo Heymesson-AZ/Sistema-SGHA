@@ -10,7 +10,7 @@ if (
         session_start();
     }
     if (isset($_SESSION['usuario']) && isset($_SESSION['perfil'])) {
-        header('Location: index.php');
+        header('Location: index.php?principal');
         exit();
     }
     if (!empty($_COOKIE['sgha_manter_logado'])) {
@@ -31,7 +31,7 @@ if (
         include_once __DIR__ . '/autoload.php';
         $controllerAutoLogin = new Controller();
         if ($controllerAutoLogin->tentarLoginPorCookie()) {
-            header('Location: index.php');
+            header('Location: index.php?principal');
             exit();
         }
     }
