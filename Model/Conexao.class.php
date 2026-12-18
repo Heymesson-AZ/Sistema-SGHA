@@ -35,9 +35,34 @@ class Conexao
         }
     }
 
+    // Carrega automaticamente o arquivo .env da raiz caso as variáveis ainda não tenham sido carregadas
+    private function carregarEnvSeNecessario()
+    {
+        if (getenv('DB_HOST') !== false || getenv('DB_USER') !== false || !empty($_ENV['DB_HOST'])) {
+            return;
+        }
+        $caminhoEnv = dirname(__DIR__) . DIRECTORY_SEPARATOR . '.env';
+        if (!file_exists($caminhoEnv)) {
+            return;
+        }
+        $env = @parse_ini_file($caminhoEnv, false, INI_SCANNER_RAW);
+        if (!is_array($env)) {
+            return;
+        }
+        foreach ($env as $key => $value) {
+            $value = trim((string)$value, "\"'");
+            if (getenv($key) === false) {
+                putenv("$key=$value");
+                $_ENV[$key] = $value;
+                $_SERVER[$key] = $value;
+            }
+        }
+    }
+
     // Configuração de Conexao com base no Servidor detectado
     private function configurarBanco()
     {
+        $this->carregarEnvSeNecessario();
         $ambiente = $this->ambiente();
         // local {Ambiente de Teste}
         if ($ambiente === 'local') {
